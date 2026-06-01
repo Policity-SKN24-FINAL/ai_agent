@@ -1,0 +1,62 @@
+# ════════════════════════════════════════════════
+# POLICITY .gitignore
+# ════════════════════════════════════════════════
+
+# ── Python 캐시 ──────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.Python
+
+# ── 가상환경 ─────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── API 키 / 환경변수 ────────────────────────────
+.env
+.env.*
+secrets.py
+config_secret.py
+
+# ── Jupyter 노트북 실행 결과 ──────────────────────
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# ── DB 파일 (로컬 SQLite) ─────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Qdrant 로컬 스토리지 ─────────────────────────
+# S3에서 받아서 쓰는 것 (README 참고)
+_02_ai_agent/qdrant_storage/
+!_02_ai_agent/qdrant_storage/.gitkeep
+
+# ── 크롤링 수집 결과물 (대용량) ───────────────────
+_03_data_pipeline/collectors/output/
+_03_data_pipeline/data/
+
+# ── 로그 ─────────────────────────────────────────
+*.log
+logs/
+_03_data_pipeline/logs/
+
+# ── HuggingFace 모델 캐시 ────────────────────────
+.cache/
+
+# ── OS / 에디터 ──────────────────────────────────
+.DS_Store
+.DS_Store?
+Thumbs.db
+desktop.ini
+.idea/
+*.swp
+*.swo
+
+# ── 빌드 / 배포 ──────────────────────────────────
+dist/
+build/
+*.egg-info/
+.eggs/
