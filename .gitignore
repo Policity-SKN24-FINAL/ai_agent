@@ -38,3 +38,24 @@ Thumbs.db
 
 # ── Jupyter ──────────────────────────────────────
 .ipynb_checkpoints/
+
+# ── 토론 에이전트 출력 ────────────────────────────
+output/
+!output/.gitkeep
+
+# ── LangGraph Checkpoint ─────────────────────────
+*.db
+*.db-shm
+*.db-wal
+
+# ── 혐오표현 데이터셋 (용량 큼) ───────────────────
+agents/debate/hate_dataset.json
+
+# ── 원본 데이터 (용량 큼, S3/드라이브에서 받아서 사용) ───────────────────
+1차 전처리/
+data/
+
+# ── 임베딩  ──────────────────────────────────────────────────
+embed_documents.py
+embed_cache/
+*.embed_done

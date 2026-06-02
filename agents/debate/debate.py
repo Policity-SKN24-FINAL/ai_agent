@@ -1,6 +1,9 @@
+# ⚠️ 이 파일은 구버전입니다. LangGraph 멀티에이전트 시스템으로 교체됨.
+# 새 진입점: agents/debate/__init__.py → build_debate_graph()
+# 이 파일은 삭제 예정입니다.
 """
-pipeline/pipelines/debate.py
-AI vs AI / AI vs User 토론 파이프라인 (Qdrant 로컬 파일 스토리지 직결 완결본)
+pipeline/pipelines/debate.py  (DEPRECATED)
+→ 대체: agents/debate/graph.py
 
 토론 흐름 (REQ-DEBATE-001 ~ REQ-DEBATE-006):
 
