@@ -16,6 +16,7 @@ test_debate.py
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import textwrap
@@ -25,6 +26,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# 타이밍 로그 출력 설정 (우리 코드만)
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+logging.getLogger("agents").setLevel(logging.INFO)
 
 # 출력 버퍼링 비활성화 (실시간 출력)
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -108,17 +117,20 @@ def test_ai_vs_ai():
     print(SEP2)
 
     t0 = time.time()
+    t_last = t0
     printed_count = 0
     result = None
 
     for event in graph.stream(state, config=config, stream_mode="values"):
         messages = event.get("messages", [])
-        # 새로 추가된 발언만 출력
         while printed_count < len(messages):
+            now   = time.time()
+            dt    = now - t_last
+            t_last = now
             msg   = messages[printed_count]
             side  = "✅ 찬성" if msg.get("participant") == "pro" else "❌ 반대"
             mtype = TYPE_LABEL.get(msg.get("msg_type", ""), msg.get("msg_type", ""))
-            print(f"\n[{printed_count+1:02d}] {side}  ·  {mtype}", flush=True)
+            print(f"\n[{printed_count+1:02d}] {side}  ·  {mtype}  ({dt:.1f}s)", flush=True)
             print(SEP, flush=True)
             for line in textwrap.wrap(msg.get("content", ""), width=80):
                 print(f"  {line}", flush=True)

@@ -106,12 +106,15 @@ def make_nodes(tools: DebateTools, openai_client: OpenAI, engine=None):
     # ── 발언 생성 공통 함수 ──────────────────────────────────────────────
     def _generate_speech(state: DebateState, speaker: str) -> tuple[str, list]:
         """RAG 검색 → 발언 생성, (speech, sources) 반환"""
+        import time as _time
         policy     = state["policy_card"]
         difficulty = state["difficulty"]
         msg_type   = _get_msg_type(state)
 
         # RAG 검색
+        _t0 = _time.time()
         sources = tools.search_evidence(policy.get("title", ""))
+        logger.info(f"[타이밍] RAG 검색: {_time.time()-_t0:.2f}s")
 
         # 시스템 프롬프트 선택
         evidence_text = tools.format_sources_text(sources)
@@ -135,7 +138,9 @@ def make_nodes(tools: DebateTools, openai_client: OpenAI, engine=None):
             {"role": "system", "content": system},
             {"role": "user",   "content": user_content},
         ]
+        _t1 = _time.time()
         speech = _llm(messages, openai_client, max_tokens=600)
+        logger.info(f"[타이밍] LLM 발언생성: {_time.time()-_t1:.2f}s")
         return speech, sources
 
     # ────────────────────────────────────────────────────────────────────
@@ -173,55 +178,37 @@ def make_nodes(tools: DebateTools, openai_client: OpenAI, engine=None):
         }
 
     # ────────────────────────────────────────────────────────────────────
-    # 4. bias_check_node — 편향검토 에이전트
+    # 4. bias_check_node — 통합 검증 (편향 + 사실 정확성 + 출처 충분성)
     # ────────────────────────────────────────────────────────────────────
     def bias_check_node(state: DebateState) -> dict:
-        speech = state.get("pending_speech", "")
-        result = tools.check_ai_bias(speech)
+        import time as _time
+        speech  = state.get("pending_speech", "")
+        sources = state.get("pending_sources", [])
+        is_hard = state["difficulty"] == "hard"
+
+        _t2 = _time.time()
+        result = tools.verify_combined(speech, sources, is_hard=is_hard)
+        logger.info(f"[타이밍] 통합검증: {_time.time()-_t2:.2f}s")
         passed = result["passed"]
-        logger.info(f"[편향검토] passed={passed}, reason={result['reason']}")
+        logger.info(f"[통합검증] passed={passed}, failed={result.get('failed', 'none')}, reason={result['reason']}")
 
         new_retry = state["bias_retry_count"] + (0 if passed else 1)
-        # 3회 초과 시 강제 통과
         if new_retry >= MAX_BIAS_RETRY and not passed:
-            logger.warning(f"[편향검토] 최대 재시도 도달 → 강제 통과")
+            logger.warning("[통합검증] 최대 재시도 도달 → 강제 통과")
             passed = True
 
         return {
-            "bias_check_passed": passed,
-            "bias_retry_count":  new_retry,
+            "bias_check_passed":     passed,
+            "bias_retry_count":      new_retry,
+            "evidence_check_passed": passed,
+            "evidence_retry_count":  0,
         }
 
     # ────────────────────────────────────────────────────────────────────
-    # 5. evidence_check_node — 근거확인 에이전트
+    # 5. evidence_check_node — bias_check에서 통합 처리되므로 pass-through
     # ────────────────────────────────────────────────────────────────────
     def evidence_check_node(state: DebateState) -> dict:
-        speech   = state.get("pending_speech", "")
-        sources  = state.get("pending_sources", [])
-        difficulty = state["difficulty"]
-
-        # 사실 정확성 (항상)
-        fact_result = tools.verify_factual_accuracy(speech, sources)
-        passed = fact_result["passed"]
-        reason = fact_result["reason"]
-        logger.info(f"[근거확인] factual={passed}")
-
-        # 출처 충분성 (hard 모드만)
-        if passed and difficulty == "hard":
-            src_result = tools.verify_source_sufficiency(speech, sources)
-            passed = src_result["passed"]
-            reason = src_result["reason"]
-            logger.info(f"[근거확인] source_sufficiency={passed}")
-
-        new_retry = state["evidence_retry_count"] + (0 if passed else 1)
-        if new_retry >= MAX_EVIDENCE_RETRY and not passed:
-            logger.warning(f"[근거확인] 최대 재시도 도달 → 강제 통과")
-            passed = True
-
-        return {
-            "evidence_check_passed": passed,
-            "evidence_retry_count":  new_retry,
-        }
+        return {}
 
     # ────────────────────────────────────────────────────────────────────
     # 6. save_message_node — 발언 저장 + 진행 상태 업데이트

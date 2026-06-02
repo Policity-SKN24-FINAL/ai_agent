@@ -17,6 +17,7 @@ from .filters import quick_filter
 from .hate_vector import vector_hate_filter
 from .prompts import (
     BIAS_CHECK_PROMPT,
+    COMBINED_VERIFY_PROMPT,
     FACTUAL_VERIFY_PROMPT,
     SOURCE_VERIFY_PROMPT,
     USER_INPUT_CHECK_PROMPT,
@@ -105,7 +106,33 @@ class DebateTools:
             logger.warning(f"search_evidence 오류: {e}")
             return []
 
-    # ── 2. 사실 정확성 검증 ───────────────────────────────────────────────
+    # ── 2. 통합 검증 (편향 + 사실 정확성 + 출처 충분성) ─────────────────
+
+    def verify_combined(self, speech: str, sources: List[Dict], is_hard: bool = False) -> Dict:
+        """편향·사실정확성·출처충분성을 LLM 호출 1번으로 검증."""
+        try:
+            prompt = COMBINED_VERIFY_PROMPT.format(
+                speech=speech, sources=_format_sources(sources)
+            )
+            result = _llm_json([{"role": "user", "content": prompt}],
+                               self.openai_client, model=self.llm_model)
+            bias    = result.get("bias",    {})
+            factual = result.get("factual", {})
+            source  = result.get("source",  {})
+
+            # 편향 or 사실 오류는 항상 체크, 출처는 hard 모드만
+            if not bool(bias.get("passed", True)):
+                return {"passed": False, "reason": bias.get("reason", ""), "failed": "bias"}
+            if not bool(factual.get("passed", True)):
+                return {"passed": False, "reason": factual.get("reason", ""), "failed": "factual"}
+            if is_hard and not bool(source.get("passed", True)):
+                return {"passed": False, "reason": source.get("reason", ""), "failed": "source"}
+            return {"passed": True, "reason": "통과"}
+        except Exception as e:
+            logger.warning(f"verify_combined 오류: {e}")
+            return {"passed": True, "reason": f"검증 오류: {e}"}
+
+    # ── 하위 호환용 개별 메서드 (nodes.py 직접 참조 시 사용) ─────────────
 
     def verify_factual_accuracy(self, speech: str, sources: List[Dict]) -> Dict:
         try:
@@ -119,8 +146,6 @@ class DebateTools:
             logger.warning(f"verify_factual_accuracy 오류: {e}")
             return {"passed": True, "reason": f"검증 오류: {e}"}
 
-    # ── 3. 출처 충분성 검증 (hard 전용) ──────────────────────────────────
-
     def verify_source_sufficiency(self, speech: str, sources: List[Dict]) -> Dict:
         try:
             prompt = SOURCE_VERIFY_PROMPT.format(
@@ -133,7 +158,7 @@ class DebateTools:
             logger.warning(f"verify_source_sufficiency 오류: {e}")
             return {"passed": True, "reason": f"검증 오류: {e}"}
 
-    # ── 4. AI 발언 편향 검토 ─────────────────────────────────────────────
+    # ── 3. AI 발언 편향 검토 ─────────────────────────────────────────────
 
     def check_ai_bias(self, speech: str) -> Dict:
         try:
