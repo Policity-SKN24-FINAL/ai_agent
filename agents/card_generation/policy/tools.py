@@ -1,6 +1,3 @@
-"""
-pipeline/pipelines/policy_card/tools.py
-"""
 import logging
 from ddgs import DDGS
 
@@ -12,7 +9,6 @@ def web_search(query: str, max_results: int = 3) -> str:
     
     try:
         with DDGS() as ddgs:
-            # DDGS.text()는 제너레이터이므로 리스트로 변환하여 잘라냅니다.
             results = list(ddgs.text(query, max_results=max_results))
         
         if not results:
@@ -28,7 +24,7 @@ def web_search(query: str, max_results: int = 3) -> str:
         logger.error(f"검색 툴 실행 중 오류 발생: {e}")
         return f"검색 실패: {str(e)}"
 
-# LLM에게 쥐여줄 도구 설명서 (OpenAI Function Calling 규격)
+# 설명서 (OpenAI Function Calling 규격)
 SEARCH_TOOL_SCHEMA = {
     "type": "function",
     "function": {

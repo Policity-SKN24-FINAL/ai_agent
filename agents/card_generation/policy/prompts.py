@@ -1,17 +1,5 @@
-"""
-pipeline/pipelines/policy_card/prompts.py
-
-변경사항:
-  - _EVALUATE_CORE_PROMPT, _EVALUATE_PROS_PROMPT 제거
-    → 각 팀 Supervisor 프롬프트에 편향+품질 판단 통합
-  - 평가 기준 현실화: 300자 이상 + 편향 없음 + 창작 없음 → 통과
-  - _CORE_PROMPT: search_context 파라미터 추가
-  - _PROS_ONLY_PROMPT → _PROS_PROMPT로 이름 통일
-  - _CONS_ONLY_PROMPT → _CONS_PROMPT로 이름 통일
-"""
-
-# ── 사실 추출 ──────────────────────────────────────────────────────────────
-_EXTRACT_POLICY_PROMPT = """\
+# 사실 추출
+EXTRACT_POLICY_PROMPT = """
 다음 정책/법안 문서에서 카드 작성에 필요한 핵심 사실만 추출하세요.
 문서에 없는 내용은 절대 추측하거나 창작하지 마세요.
 
@@ -33,7 +21,7 @@ JSON 응답:
   "key_points":   ["핵심 포인트 3-5개"]
 }}"""
 
-_EXTRACT_ARTICLE_PROMPT = """\
+EXTRACT_ARTICLE_PROMPT = """
 다음 기사에서 카드 작성에 필요한 핵심 사실을 추출하세요.
 
 [기사]
@@ -51,8 +39,8 @@ JSON 응답:
   "stance":     "찬성|반대|중립 및 근거 (1문장)"
 }}"""
 
-# ── SUMMARY 탭 ──────────────────────────────────────────────────────────────
-_SUMMARY_PROMPT = """\
+# SUMMARY 탭
+SUMMARY_PROMPT = """
 다음 정책/법안 사실을 바탕으로 SUMMARY 탭 내용을 JSON으로 작성하세요.
 
 [정책/법안 핵심 사실]
@@ -75,8 +63,8 @@ JSON 응답:
   }}
 }}"""
 
-# ── CORE 탭 생성 ───────────────────────────────────────────────────────────
-_CORE_PROMPT = """\
+# CORE 탭 생성
+CORE_PROMPT = """
 다음 자료를 바탕으로 CORE 탭(본문)을 작성하세요.
 
 [정책/법안 핵심 사실]
@@ -108,7 +96,7 @@ JSON 응답:
 }}"""
 
 # ── CORE 팀 Supervisor — 품질+편향 통합 판단 (evaluate_core 흡수) ──────────
-_CORE_SUPERVISOR_PROMPT = """\
+CORE_SUPERVISOR_PROMPT = """
 당신은 정책 카드 핵심 내용(CORE)의 편집장입니다.
 
 [현재 초안]
@@ -143,8 +131,8 @@ _CORE_SUPERVISOR_PROMPT = """\
 
 JSON 응답: {{"next_worker": "SEARCH"|"GENERATE"|"FINISH", "feedback": "지시사항 또는 검색 키워드"}}"""
 
-# ── 찬성 의견 생성 ──────────────────────────────────────────────────────────
-_PROS_PROMPT = """\
+# 찬성 의견 생성
+PROS_PROMPT = """
 다음 정책/법안 사실을 바탕으로 찬성 입장을 작성하세요.
 
 [정책/법안 핵심 사실]
@@ -162,8 +150,8 @@ _PROS_PROMPT = """\
 JSON 응답:
 {{"argument": "구체적 찬성 근거 (200자 이상)"}}"""
 
-# ── 찬성 팀 Supervisor — 편향+품질 통합 판단 (evaluate_pros 흡수) ──────────
-_PROS_SUPERVISOR_PROMPT = """\
+# 찬성 팀 Supervisor — 편향+품질 통합 판단 (evaluate_pros 흡수)
+PROS_SUPERVISOR_PROMPT = """\
 당신은 정책 카드의 찬성 의견을 검수하는 편집장입니다.
 
 [현재 찬성 초안]
@@ -186,8 +174,8 @@ _PROS_SUPERVISOR_PROMPT = """\
 
 JSON 응답: {{"next_worker": "GENERATE"|"FINISH", "feedback": "지시사항"}}"""
 
-# ── 반대 의견 생성 ──────────────────────────────────────────────────────────
-_CONS_PROMPT = """\
+# 반대 의견 생성
+CONS_PROMPT = """
 당신은 정책의 부작용과 사각지대를 날카롭게 파고드는 비판적 논설위원입니다.
 제공된 자료와 추가 수집 자료를 종합해 구체적인 반대 의견을 작성하세요.
 
@@ -207,8 +195,8 @@ _CONS_PROMPT = """\
 JSON 응답:
 {{"argument": "구체적 반대 근거 (200자 이상)"}}"""
 
-# ── 반대 팀 Supervisor — 편향+검색+품질 통합 판단 ──────────────────────────
-_CONS_SUPERVISOR_PROMPT = """\
+# 반대 팀 Supervisor — 편향+검색+품질 통합 판단
+CONS_SUPERVISOR_PROMPT = """
 당신은 정책의 부작용을 검증하는 비평가 편집장입니다.
 
 [정책/법안 핵심 사실 (검색 키워드 참고용)]

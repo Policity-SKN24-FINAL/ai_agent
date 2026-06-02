@@ -17,8 +17,8 @@ class PolicyCardState(TypedDict, total=False):
     core_content:     str
     discussion_question: str
     core_retry:       int
-    core_passed:      bool          # 퀄리티+편향 모두 통과했는지 여부
-    core_feedback:    str           # Critic의 수정 지시사항
+    core_passed:      bool
+    core_feedback:    str 
 
     # ── OPINION 탭 (작성 및 평가) ────────────────────────────────────────────
     perspectives:           List[Dict]

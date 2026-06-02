@@ -1,44 +1,22 @@
-"""
-pipeline/pipelines/policy_card/nodes.py
-
-변경사항:
-  - evaluate_core_node, regenerate_core_node 제거 → Core 팀 Supervisor에 통합
-  - evaluate_pros_node, regenerate_pros_node 제거 → Pros 팀 Supervisor에 통합
-  - _core_supervisor except 블록 NameError 버그 수정
-  - _EVALUATE_PERSPECTIVES_PROMPT NameError 버그 수정
-  - 찬성 팀을 Core/Cons 팀과 동일한 Supervisor 패턴으로 통일
-  - search_context를 _CORE_PROMPT, _CONS_PROMPT에 전달
-"""
 import json
 import logging
 from typing import Dict, TypedDict
 
+from openai import OpenAI
+from qdrant_client import QdrantClient
 from langgraph.graph import StateGraph, END, START
 
 from config import LLM_MODEL, LLM_MODEL_FAST
 from utils import llm
-from db.rdb import save_card, save_bias_log
-try:
-    from db.vectordb import upsert_card as _chroma_upsert_card
-    _HAS_CHROMA = True
-except Exception:
-    _HAS_CHROMA = False
-
-try:
-    import sys as _sys, os as _os
-    _sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), '..', '..', 'embedding_hf'))
-    from vectordb_qdrant import upsert_card as _qdrant_upsert_card
-    _HAS_QDRANT = True
-except Exception:
-    _HAS_QDRANT = False
+from db.retriever import upsert_card
 
 from .state import PolicyCardState
 from .prompts import (
-    _EXTRACT_POLICY_PROMPT, _EXTRACT_ARTICLE_PROMPT,
-    _SUMMARY_PROMPT,
-    _CORE_PROMPT, _CORE_SUPERVISOR_PROMPT,
-    _PROS_PROMPT, _PROS_SUPERVISOR_PROMPT,
-    _CONS_PROMPT, _CONS_SUPERVISOR_PROMPT,
+    EXTRACT_POLICY_PROMPT, EXTRACT_ARTICLE_PROMPT,
+    SUMMARY_PROMPT,
+    CORE_PROMPT, CORE_SUPERVISOR_PROMPT,
+    PROS_PROMPT, PROS_SUPERVISOR_PROMPT,
+    CONS_PROMPT, CONS_SUPERVISOR_PROMPT,
 )
 from .tools import web_search
 
@@ -46,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 
 def _log(msg: str) -> None:
-    """logger + print 동시 출력 — 노트북에서도 실시간으로 보임."""
     logger.info(msg)
     print(msg, flush=True)
 
@@ -66,40 +43,33 @@ class SubTeamState(TypedDict, total=False):
 # NodeManager
 # ══════════════════════════════════════════════════════════════════════════════
 class NodeManager:
-    def __init__(self, engine, chroma, client, model_key="large"):
-        self.engine    = engine
-        self.chroma    = chroma
-        self.client    = client
-        self.model_key = model_key
+    def __init__(self, qdrant_client: QdrantClient, openai_client: OpenAI, model_key: str = "large"):
+        self.qdrant_client = qdrant_client
+        self.client        = openai_client
+        self.model_key     = model_key
 
-        # 서브그래프 3개 빌드
         self.core_team = self._build_team(
-            supervisor_fn = self._core_supervisor,
-            searcher_fn   = self._core_searcher,
-            generator_fn  = self._core_generator,
+            supervisor_fn=self._core_supervisor,
+            searcher_fn=self._core_searcher,
+            generator_fn=self._core_generator,
         )
         self.pros_team = self._build_team(
-            supervisor_fn = self._pros_supervisor,
-            searcher_fn   = None,               # 찬성팀은 검색 없음
-            generator_fn  = self._pros_generator,
+            supervisor_fn=self._pros_supervisor,
+            searcher_fn=None,
+            generator_fn=self._pros_generator,
         )
         self.cons_team = self._build_team(
-            supervisor_fn = self._cons_supervisor,
-            searcher_fn   = self._cons_searcher,
-            generator_fn  = self._cons_generator,
+            supervisor_fn=self._cons_supervisor,
+            searcher_fn=self._cons_searcher,
+            generator_fn=self._cons_generator,
         )
 
     # ─── 공용 서브그래프 빌더 ─────────────────────────────────────────────────
     def _build_team(self, supervisor_fn, generator_fn, searcher_fn=None) -> StateGraph:
-        """
-        Supervisor → (SEARCH →) Generator → Supervisor 루프를 만드는 공용 빌더.
-        searcher_fn이 None이면 SEARCH 엣지 없이 GENERATE/FINISH만.
-        """
         team = StateGraph(SubTeamState)
         team.add_node("Supervisor", supervisor_fn)
         team.add_node("Generator",  generator_fn)
 
-        # START → Generator 먼저: 초안 없이 Supervisor가 FINISH 때리는 문제 방지
         team.add_edge(START, "Generator")
         team.add_edge("Generator", "Supervisor")
 
@@ -122,7 +92,6 @@ class NodeManager:
 
     # ─── 공용 Supervisor 호출 헬퍼 ───────────────────────────────────────────
     def _call_supervisor(self, prompt: str) -> Dict:
-        """Supervisor LLM 호출. 파싱 실패 시 안전하게 FINISH 반환."""
         try:
             raw = llm(
                 [{"role": "user", "content": prompt}],
@@ -143,8 +112,7 @@ class NodeManager:
     def _core_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 3:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
-
-        prompt = _CORE_SUPERVISOR_PROMPT.format(
+        prompt = CORE_SUPERVISOR_PROMPT.format(
             draft          = state.get("draft", "아직 없음"),
             policy_facts   = state.get("policy_facts", ""),
             article_facts  = state.get("article_facts", ""),
@@ -166,7 +134,7 @@ class NodeManager:
 
     def _core_generator(self, state: SubTeamState) -> Dict:
         prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
-                 _CORE_PROMPT.format(
+                 CORE_PROMPT.format(
                      policy_facts   = state.get("policy_facts", ""),
                      article_facts  = state.get("article_facts", ""),
                      search_context = state.get("search_context", "없음"),
@@ -183,13 +151,12 @@ class NodeManager:
             return {"draft": "{}", "loop_count": state.get("loop_count", 0) + 1}
 
     # ══════════════════════════════════════════════════════════════════════════
-    # PROS 팀 (찬성 — 검색 없음)
+    # PROS 팀
     # ══════════════════════════════════════════════════════════════════════════
     def _pros_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 2:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
-
-        prompt = _PROS_SUPERVISOR_PROMPT.format(
+        prompt = PROS_SUPERVISOR_PROMPT.format(
             draft      = state.get("draft", "아직 없음"),
             loop_count = state.get("loop_count", 0),
         )
@@ -199,7 +166,7 @@ class NodeManager:
 
     def _pros_generator(self, state: SubTeamState) -> Dict:
         prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
-                 _PROS_PROMPT.format(
+                 PROS_PROMPT.format(
                      policy_facts  = state.get("policy_facts", ""),
                      article_facts = state.get("article_facts", ""),
                  )
@@ -215,13 +182,12 @@ class NodeManager:
             return {"draft": "{}", "loop_count": state.get("loop_count", 0) + 1}
 
     # ══════════════════════════════════════════════════════════════════════════
-    # CONS 팀 (반대 — 검색 있음)
+    # CONS 팀
     # ══════════════════════════════════════════════════════════════════════════
     def _cons_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 3:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
-
-        prompt = _CONS_SUPERVISOR_PROMPT.format(
+        prompt = CONS_SUPERVISOR_PROMPT.format(
             draft          = state.get("draft", "아직 없음"),
             policy_facts   = state.get("policy_facts", ""),
             search_context = state.get("search_context", "없음"),
@@ -233,7 +199,6 @@ class NodeManager:
 
     def _cons_searcher(self, state: SubTeamState) -> Dict:
         raw_query = state.get("supervisor_feedback", "")
-        # Supervisor가 여러 키워드를 따옴표+쉼표로 묶어 반환하는 경우 첫 번째만 사용
         query = raw_query.strip("'\"").split("',")[0].split("\",")[0].strip("'\" ")
         _log(f"🔎 [CONS Searcher] '{query}'")
         result = web_search(query)
@@ -244,7 +209,7 @@ class NodeManager:
 
     def _cons_generator(self, state: SubTeamState) -> Dict:
         prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
-                 _CONS_PROMPT.format(
+                 CONS_PROMPT.format(
                      policy_facts   = state.get("policy_facts", ""),
                      article_facts  = state.get("article_facts", ""),
                      search_context = state.get("search_context", "없음"),
@@ -263,15 +228,13 @@ class NodeManager:
     # ══════════════════════════════════════════════════════════════════════════
     # 메인 그래프 노드들
     # ══════════════════════════════════════════════════════════════════════════
-
     def extract_facts_node(self, state: PolicyCardState) -> Dict:
-        """정책/법안 원문 + 관련 기사 → 구조화 사실 추출"""
         source   = state.get("source", {})
         doc_text = json.dumps(source, ensure_ascii=False, default=str)[:5000]
 
         try:
             policy_facts = json.loads(llm(
-                [{"role": "user", "content": _EXTRACT_POLICY_PROMPT.format(policy_doc=doc_text)}],
+                [{"role": "user", "content": EXTRACT_POLICY_PROMPT.format(policy_doc=doc_text)}],
                 self.client, model=LLM_MODEL_FAST, max_tokens=1000, json_mode=True,
             ))
         except Exception as e:
@@ -281,7 +244,7 @@ class NodeManager:
         for art in (state.get("related_articles") or [])[:5]:
             try:
                 article_facts.append(json.loads(llm(
-                    [{"role": "user", "content": _EXTRACT_ARTICLE_PROMPT.format(
+                    [{"role": "user", "content": EXTRACT_ARTICLE_PROMPT.format(
                         publisher = art.get("press", art.get("publisher", "")),
                         title     = art.get("title", ""),
                         content   = art.get("content", "")[:2000],
@@ -295,10 +258,9 @@ class NodeManager:
         return {"policy_facts": policy_facts, "article_facts": article_facts}
 
     def generate_summary_node(self, state: PolicyCardState) -> Dict:
-        """SUMMARY 탭 생성"""
         try:
             summary = json.loads(llm(
-                [{"role": "user", "content": _SUMMARY_PROMPT.format(
+                [{"role": "user", "content": SUMMARY_PROMPT.format(
                     policy_facts=json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
                 )}],
                 self.client, model=LLM_MODEL, max_tokens=800, json_mode=True,
@@ -309,7 +271,6 @@ class NodeManager:
             return {"summary": {}}
 
     def generate_core_node(self, state: PolicyCardState) -> Dict:
-        """CORE 탭 — Core 팀 서브그래프 가동"""
         _log("🚀 [generate_core] Core 팀 서브그래프 시작")
         initial: SubTeamState = {
             "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
@@ -333,7 +294,6 @@ class NodeManager:
             return {"core_content": "", "discussion_question": ""}
 
     def generate_pros_node(self, state: PolicyCardState) -> Dict:
-        """찬성 의견 — Pros 팀 서브그래프 가동"""
         _log("🚀 [generate_pros] Pros 팀 서브그래프 시작")
         initial: SubTeamState = {
             "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
@@ -354,7 +314,6 @@ class NodeManager:
             return {"perspectives": []}
 
     def generate_cons_node(self, state: PolicyCardState) -> Dict:
-        """반대 의견 — Cons 팀 서브그래프 가동 후 기존 perspectives에 병합"""
         _log("🚀 [generate_cons] Cons 팀 서브그래프 시작")
         initial: SubTeamState = {
             "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
@@ -377,7 +336,6 @@ class NodeManager:
             return {}
 
     def assemble_node(self, state: PolicyCardState) -> Dict:
-        """최종 카드 데이터 조립"""
         summary = dict(state.get("summary", {}))
         if state.get("discussion_question"):
             summary["discussion_question"] = state["discussion_question"]
@@ -395,44 +353,18 @@ class NodeManager:
         return {"card_data": card_data}
 
     def save_node(self, state: PolicyCardState) -> Dict:
-        """RDB + ChromaDB 저장"""
+        """Qdrant에 카드 저장. RDB 저장은 Django에서 관리."""
         card_data = state.get("card_data", {})
         if not card_data:
             return {"error": "card_data 없음"}
 
-        source_id  = state.get("source", {}).get("id")
-        serialized = {
-            k: (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
-            for k, v in card_data.items()
-        }
         try:
-            card_id = save_card(
-                self.engine,
+            card_id = upsert_card(
+                self.qdrant_client,
+                card_data,
                 state.get("card_type", "POLICY"),
-                serialized,
-                [source_id] if source_id else [],
             )
+            _log(f"💾 [save] {state.get('card_type')} 카드 #{card_id} Qdrant 저장 완료")
+            return {"card_id": card_id}
         except Exception as e:
             return {"error": str(e)}
-
-        for tab_type, log_entry in state.get("bias_log", {}).items():
-            is_det, det_text, action = log_entry
-            save_bias_log(self.engine, card_id, tab_type, is_det, det_text, action)
-
-        # VectorDB 저장 — None이면 스킵
-        if self.chroma is not None:
-            try:
-                from qdrant_client import QdrantClient as _QC
-                if _HAS_QDRANT and isinstance(self.chroma, _QC):
-                    _qdrant_upsert_card(
-                        self.chroma, card_id, card_data,
-                        state.get("card_type", "POLICY"),
-                    )
-                elif _HAS_CHROMA:
-                    _chroma_upsert_card(self.chroma, self.client, card_id, serialized,
-                                        self.model_key, state.get("card_type", "POLICY"))
-            except Exception as e:
-                _log(f"⚠️  [save] VectorDB upsert 실패 (무시): {e}")
-
-        _log(f"💾 [save] {state.get('card_type')} 카드 #{card_id} 저장 완료")
-        return {"card_id": card_id}
