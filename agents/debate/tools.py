@@ -1,36 +1,61 @@
 """
 agents/debate/tools.py
-토론 에이전트 툴 모음 (DebateTools 클래스)
-
-search_evidence → db.retriever.retrieve_all 사용
-필터 파이프라인: 1차(사전) → 2차(LLM 주제이탈+맥락혐오) → 3차(벡터)
+멀티에이전트 구성:
+  ProAgent    : 찬성 측 발언 생성 (RAG 검색 포함)
+  ConAgent    : 반대 측 발언 생성 (RAG 검색 포함)
+  ReviewAgent : AI 발언 편향·혐오 검토
+  SummaryAgent: 토론 종료 후 요약 생성
+  UserFilterTools: 사용자 입력 3단계 필터 (도구로 유지)
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from openai import OpenAI
 
 from .filters import quick_filter
 from .hate_vector import vector_hate_filter
 from .prompts import (
-    BIAS_CHECK_PROMPT,
-    COMBINED_VERIFY_PROMPT,
-    FACTUAL_VERIFY_PROMPT,
-    SOURCE_VERIFY_PROMPT,
+    CON_MSG_TYPE_INSTRUCTION,
+    CON_SYSTEM_EASY,
+    CON_SYSTEM_HARD,
+    PRO_MSG_TYPE_INSTRUCTION,
+    PRO_SYSTEM_EASY,
+    PRO_SYSTEM_HARD,
+    REVIEW_PROMPT,
     USER_INPUT_CHECK_PROMPT,
+    NO_USER_FEEDBACK_INSTRUCTION,
+    USER_FEEDBACK_INSTRUCTION,
+    _SUMMARY_BASE,
 )
 
 logger = logging.getLogger(__name__)
 
 
-def _llm_json(messages: list, client: OpenAI, model: str = "gpt-4o-mini") -> dict:
+# ════════════════════════════════════════════════════════════════════════════
+# 내부 유틸
+# ════════════════════════════════════════════════════════════════════════════
+
+def _llm_text(messages: list, client: OpenAI, model: str = "gpt-4o-mini",
+              max_tokens: int = 600, temperature: float = 0.7) -> str:
+    resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+def _llm_json(messages: list, client: OpenAI, model: str = "gpt-4o-mini",
+              max_tokens: int = 600) -> dict:
     resp = client.chat.completions.create(
         model=model,
         messages=messages,
         response_format={"type": "json_object"},
+        max_tokens=max_tokens,
         temperature=0,
     )
     return json.loads(resp.choices[0].message.content)
@@ -66,131 +91,281 @@ def _format_sources(results: List[Dict]) -> str:
     return "\n\n".join(lines)
 
 
-class DebateTools:
+def _search_evidence(query: str, vector_client, openai_client: OpenAI,
+                     model_key: str) -> List[Dict]:
+    try:
+        from db.retriever import retrieve_all
+        return retrieve_all(
+            query=query,
+            client=vector_client,
+            model_key=model_key,
+            openai_client=openai_client,
+            top_k=5,
+            news_k=3,
+            policy_k=3,
+            bill_k=3,
+        )
+    except Exception as e:
+        logger.warning(f"search_evidence 오류: {e}")
+        return []
 
-    def __init__(
-        self,
-        vector_client,
-        openai_client: OpenAI,
-        model_key: str = "ko-sroberta",
-        llm_model: str = "gpt-4o-mini",
-    ):
-        self.vector_client = vector_client
+
+# ════════════════════════════════════════════════════════════════════════════
+# ProAgent — 찬성 측 발언 생성
+# ════════════════════════════════════════════════════════════════════════════
+
+def _build_history(messages: list) -> str:
+    """공유 이력 텍스트 생성 (최근 8개)."""
+    lines = []
+    for m in messages[-8:]:
+        label = {"pro": "찬성(PRO)", "con": "반대(CON)", "user": "사용자"}.get(
+            m["participant"], m["participant"])
+        lines.append(f"[{label} / {m['msg_type']}] {m['content'][:300]}")
+    return "\n".join(lines)
+
+
+def _get_last_opponent_speech(history: list, my_side: str) -> str:
+    """상대방의 가장 최근 발언 전문 반환 (rebuttal/response 시 직접 인용용)."""
+    opponent = "con" if my_side == "pro" else "pro"
+    for msg in reversed(history):
+        if msg["participant"] == opponent and msg["msg_type"] in ("argument", "rebuttal", "response", "position"):
+            return msg["content"]
+    return ""
+
+
+def _build_user_content(msg_type: str, history: list, my_side: str,
+                        instruction: str, used_arguments: list[str]) -> str:
+    """유저 메시지 조립 — 논거 추적 + rebuttal 직전 발언 주입."""
+    parts = []
+
+    # 1. 이전 토론 이력
+    history_text = _build_history(history)
+    if history_text:
+        parts.append(f"[이전 토론 이력]\n{history_text}")
+
+    # 2. rebuttal / response: 상대 직전 발언 명시적 인용
+    if msg_type in ("rebuttal", "response", "extra_rebuttal", "extra_response"):
+        opponent_speech = _get_last_opponent_speech(history, my_side)
+        if opponent_speech:
+            parts.append(
+                f"[반박 대상 발언 — 반드시 이 내용을 직접 인용하며 반박할 것]\n{opponent_speech}"
+            )
+
+    # 3. 이미 사용한 논거 (반복 금지)
+    if used_arguments:
+        args_str = ", ".join(f'"{a}"' for a in used_arguments[-10:])
+        parts.append(
+            f"[이미 사용한 논거 — 반복 금지]\n{args_str}\n"
+            "위 논거와 동일하거나 유사한 주장은 이번 발언에서 사용하지 마세요. "
+            "반드시 새로운 관점이나 근거를 제시하세요."
+        )
+
+    # 4. 발언 지시 + JSON 응답 형식 요청
+    parts.append(
+        f"[지시]\n{instruction}\n\n"
+        "반드시 아래 JSON 형식으로만 응답하세요:\n"
+        '{"speech": "발언 내용 (출처 포함)", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
+    )
+
+    return "\n\n".join(parts)
+
+
+def _parse_speech_response(raw: str) -> tuple[str, list[str]]:
+    """LLM 응답에서 speech와 key_arguments 추출. 파싱 실패 시 raw 전체를 speech로."""
+    try:
+        data = json.loads(raw)
+        speech = data.get("speech", raw)
+        args   = [str(a) for a in data.get("key_arguments", [])]
+        return speech, args
+    except Exception:
+        return raw, []
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# ProAgent — 찬성 측 발언 생성
+# ════════════════════════════════════════════════════════════════════════════
+
+class ProAgent:
+    """찬성(PRO) 측 발언을 생성하는 에이전트."""
+
+    def __init__(self, openai_client: OpenAI, vector_client,
+                 model_key: str = "ko-sroberta", llm_model: str = "gpt-4o-mini"):
         self.openai_client = openai_client
+        self.vector_client = vector_client
         self.model_key     = model_key
         self.llm_model     = llm_model
 
-    # ── 1. RAG 검색 ──────────────────────────────────────────────────────
-
-    def search_evidence(
-        self,
-        query: str,
-        top_k: int = 5,
-        article_k: int = 3,
-        policy_k: int = 3,
-        bill_k: int = 3,
-    ) -> List[Dict]:
-        try:
-            from db.retriever import retrieve_all
-            return retrieve_all(
-                query=query,
-                client=self.vector_client,
-                model_key=self.model_key,
-                openai_client=self.openai_client,
-                top_k=top_k,
-                news_k=article_k,
-                policy_k=policy_k,
-                bill_k=bill_k,
-            )
-        except Exception as e:
-            logger.warning(f"search_evidence 오류: {e}")
-            return []
-
-    # ── 2. 통합 검증 (편향 + 사실 정확성 + 출처 충분성) ─────────────────
-
-    def verify_combined(self, speech: str, sources: List[Dict], is_hard: bool = False) -> Dict:
-        """편향·사실정확성·출처충분성을 LLM 호출 1번으로 검증."""
-        try:
-            prompt = COMBINED_VERIFY_PROMPT.format(
-                speech=speech, sources=_format_sources(sources)
-            )
-            result = _llm_json([{"role": "user", "content": prompt}],
-                               self.openai_client, model=self.llm_model)
-            bias    = result.get("bias",    {})
-            factual = result.get("factual", {})
-            source  = result.get("source",  {})
-
-            # 편향 or 사실 오류는 항상 체크, 출처는 hard 모드만
-            if not bool(bias.get("passed", True)):
-                return {"passed": False, "reason": bias.get("reason", ""), "failed": "bias"}
-            if not bool(factual.get("passed", True)):
-                return {"passed": False, "reason": factual.get("reason", ""), "failed": "factual"}
-            if is_hard and not bool(source.get("passed", True)):
-                return {"passed": False, "reason": source.get("reason", ""), "failed": "source"}
-            return {"passed": True, "reason": "통과"}
-        except Exception as e:
-            logger.warning(f"verify_combined 오류: {e}")
-            return {"passed": True, "reason": f"검증 오류: {e}"}
-
-    # ── 하위 호환용 개별 메서드 (nodes.py 직접 참조 시 사용) ─────────────
-
-    def verify_factual_accuracy(self, speech: str, sources: List[Dict]) -> Dict:
-        try:
-            prompt = FACTUAL_VERIFY_PROMPT.format(
-                speech=speech, sources=_format_sources(sources)
-            )
-            result = _llm_json([{"role": "user", "content": prompt}],
-                               self.openai_client, model=self.llm_model)
-            return {"passed": bool(result.get("passed", True)), "reason": result.get("reason", "")}
-        except Exception as e:
-            logger.warning(f"verify_factual_accuracy 오류: {e}")
-            return {"passed": True, "reason": f"검증 오류: {e}"}
-
-    def verify_source_sufficiency(self, speech: str, sources: List[Dict]) -> Dict:
-        try:
-            prompt = SOURCE_VERIFY_PROMPT.format(
-                speech=speech, sources=_format_sources(sources)
-            )
-            result = _llm_json([{"role": "user", "content": prompt}],
-                               self.openai_client, model=self.llm_model)
-            return {"passed": bool(result.get("passed", True)), "reason": result.get("reason", "")}
-        except Exception as e:
-            logger.warning(f"verify_source_sufficiency 오류: {e}")
-            return {"passed": True, "reason": f"검증 오류: {e}"}
-
-    # ── 3. AI 발언 편향 검토 ─────────────────────────────────────────────
-
-    def check_ai_bias(self, speech: str) -> Dict:
-        try:
-            prompt = BIAS_CHECK_PROMPT.format(speech=speech)
-            result = _llm_json([{"role": "user", "content": prompt}],
-                               self.openai_client, model=self.llm_model)
-            return {"passed": bool(result.get("passed", True)), "reason": result.get("reason", "")}
-        except Exception as e:
-            logger.warning(f"check_ai_bias 오류: {e}")
-            return {"passed": True, "reason": f"검토 오류: {e}"}
-
-    # ── 5. 사용자 입력 검사 ───────────────────────────────────────────────
-
-    def check_user_input(self, user_input: str, policy_title: str) -> Dict:
+    def generate(self, policy: dict, msg_type: str, history: list,
+                 difficulty: str = "hard",
+                 used_arguments: list[str] | None = None) -> tuple[str, list, list[str]]:
         """
-        1차: 사전 필터  — 명백한 멸칭·혐오어 즉시 차단
-        2차: LLM        — 주제이탈 + 맥락 의존형 혐오
-        3차: 벡터 유사도 — 변형·우회 표현
+        발언 생성.
+        Returns: (speech, sources, key_arguments)
         """
-        # 1차
+        used_arguments = used_arguments or []
+        sources        = _search_evidence(policy.get("title", ""), self.vector_client,
+                                          self.openai_client, self.model_key)
+        evidence_text  = _format_sources(sources)
+        prompt_kwargs  = {
+            "policy_title":      policy.get("title", ""),
+            "policy_background": str(policy.get("background", policy.get("CORE", "")))[:600],
+            "policy_summary":    " ".join(policy.get("summary_points", []))[:300],
+            "evidence":          evidence_text,
+        }
+        system = (PRO_SYSTEM_EASY if difficulty == "easy" else PRO_SYSTEM_HARD).format(**prompt_kwargs)
+        instruction  = PRO_MSG_TYPE_INSTRUCTION.get(msg_type, "")
+        user_content = _build_user_content(msg_type, history, "pro", instruction, used_arguments)
+
+        raw = _llm_text(
+            [{"role": "system", "content": system},
+             {"role": "user",   "content": user_content}],
+            self.openai_client, model=self.llm_model,
+        )
+        speech, key_args = _parse_speech_response(raw)
+        return speech, sources, key_args
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# ConAgent — 반대 측 발언 생성
+# ════════════════════════════════════════════════════════════════════════════
+
+class ConAgent:
+    """반대(CON) 측 발언을 생성하는 에이전트."""
+
+    def __init__(self, openai_client: OpenAI, vector_client,
+                 model_key: str = "ko-sroberta", llm_model: str = "gpt-4o-mini"):
+        self.openai_client = openai_client
+        self.vector_client = vector_client
+        self.model_key     = model_key
+        self.llm_model     = llm_model
+
+    def generate(self, policy: dict, msg_type: str, history: list,
+                 difficulty: str = "hard",
+                 used_arguments: list[str] | None = None) -> tuple[str, list, list[str]]:
+        """
+        발언 생성.
+        Returns: (speech, sources, key_arguments)
+        """
+        used_arguments = used_arguments or []
+        sources        = _search_evidence(policy.get("title", ""), self.vector_client,
+                                          self.openai_client, self.model_key)
+        evidence_text  = _format_sources(sources)
+        prompt_kwargs  = {
+            "policy_title":      policy.get("title", ""),
+            "policy_background": str(policy.get("background", policy.get("CORE", "")))[:600],
+            "policy_summary":    " ".join(policy.get("summary_points", []))[:300],
+            "evidence":          evidence_text,
+        }
+        system = (CON_SYSTEM_EASY if difficulty == "easy" else CON_SYSTEM_HARD).format(**prompt_kwargs)
+        instruction  = CON_MSG_TYPE_INSTRUCTION.get(msg_type, "")
+        user_content = _build_user_content(msg_type, history, "con", instruction, used_arguments)
+
+        raw = _llm_text(
+            [{"role": "system", "content": system},
+             {"role": "user",   "content": user_content}],
+            self.openai_client, model=self.llm_model,
+        )
+        speech, key_args = _parse_speech_response(raw)
+        return speech, sources, key_args
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# ReviewAgent — AI 발언 편향·혐오 검토
+# ════════════════════════════════════════════════════════════════════════════
+
+class ReviewAgent:
+    """AI 발언의 편향성과 혐오 표현을 검토하는 에이전트."""
+
+    def __init__(self, openai_client: OpenAI, llm_model: str = "gpt-4o-mini"):
+        self.openai_client = openai_client
+        self.llm_model     = llm_model
+
+    def review(self, speech: str) -> Dict:
+        """편향·혐오 검토. {"passed": bool, "failed": str, "reason": str} 반환."""
+        try:
+            prompt = REVIEW_PROMPT.format(speech=speech)
+            result = _llm_json(
+                [{"role": "user", "content": prompt}],
+                self.openai_client, model=self.llm_model,
+            )
+            passed = bool(result.get("passed", True))
+            return {
+                "passed": passed,
+                "failed": result.get("failed", "none") if not passed else "none",
+                "reason": result.get("reason", ""),
+            }
+        except Exception as e:
+            logger.warning(f"ReviewAgent.review 오류: {e}")
+            return {"passed": True, "failed": "none", "reason": f"검토 오류: {e}"}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# SummaryAgent — 토론 종료 후 요약 생성
+# ════════════════════════════════════════════════════════════════════════════
+
+class SummaryAgent:
+    """토론 전체 이력을 받아 요약 JSON을 생성하는 에이전트."""
+
+    def __init__(self, openai_client: OpenAI, llm_model: str = "gpt-4o-mini"):
+        self.openai_client = openai_client
+        self.llm_model     = llm_model
+
+    def summarize(self, policy: dict, messages: list, has_user: bool = False) -> dict:
+        transcript = "\n".join([
+            f"[{'찬성(PRO)' if m['participant']=='pro' else '반대(CON)' if m['participant']=='con' else '사용자'}"
+            f" / {m['msg_type']}] {m['content'][:200]}"
+            for m in messages
+            if m["msg_type"] != "summary"
+        ])[:4000]
+
+        user_feedback_instruction = (
+            USER_FEEDBACK_INSTRUCTION if has_user else NO_USER_FEEDBACK_INSTRUCTION
+        )
+        prompt = _SUMMARY_BASE.format(
+            policy_title=policy.get("title", ""),
+            transcript=transcript,
+            user_feedback_instruction=user_feedback_instruction,
+        )
+        try:
+            result = _llm_json(
+                [{"role": "user", "content": prompt}],
+                self.openai_client, model=self.llm_model, max_tokens=900,
+            )
+            return result
+        except Exception as e:
+            logger.warning(f"SummaryAgent.summarize 오류: {e}")
+            return {"overview": str(e), "pro_summary": {}, "con_summary": {}, "user_feedback": {}}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# UserFilterTools — 사용자 입력 3단계 필터 (도구로 유지)
+# ════════════════════════════════════════════════════════════════════════════
+
+class UserFilterTools:
+    """사용자 입력 검사: 1차 사전필터 → 2차 LLM → 3차 벡터유사도."""
+
+    def __init__(self, openai_client: OpenAI, vector_client,
+                 llm_model: str = "gpt-4o-mini"):
+        self.openai_client = openai_client
+        self.vector_client = vector_client
+        self.llm_model     = llm_model
+
+    def check(self, user_input: str, policy_title: str) -> Dict:
+        # 1차: 사전 필터
         r1 = quick_filter(user_input)
         if not r1["passed"]:
             logger.info(f"사전필터 차단: [{r1['violation_type']}] '{r1['matched']}'")
             return {"passed": False, "violation_type": r1["violation_type"], "message": r1["message"]}
 
-        # 2차
+        # 2차: LLM 주제이탈·맥락혐오
         try:
             prompt = USER_INPUT_CHECK_PROMPT.format(
                 policy_title=policy_title, user_input=user_input
             )
-            result = _llm_json([{"role": "user", "content": prompt}],
-                               self.openai_client, model=self.llm_model)
+            result = _llm_json(
+                [{"role": "user", "content": prompt}],
+                self.openai_client, model=self.llm_model,
+            )
             if not bool(result.get("passed", True)):
                 return {
                     "passed": False,
@@ -198,15 +373,48 @@ class DebateTools:
                     "message": result.get("message", ""),
                 }
         except Exception as e:
-            logger.warning(f"check_user_input LLM 오류: {e}")
+            logger.warning(f"UserFilterTools LLM 오류: {e}")
 
-        # 3차
+        # 3차: 벡터 유사도
         r3 = vector_hate_filter(user_input, self.vector_client, self.openai_client)
         if not r3["passed"]:
             logger.info(f"벡터필터 차단: [{r3['violation_type']}] score={r3['score']}")
             return {"passed": False, "violation_type": r3["violation_type"], "message": r3["message"]}
 
         return {"passed": True, "violation_type": "none", "message": ""}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 하위 호환용 — 기존 코드에서 DebateTools를 직접 참조하는 경우 대비
+# ════════════════════════════════════════════════════════════════════════════
+
+class DebateTools:
+    """
+    하위 호환용 래퍼.
+    새 코드에서는 ProAgent / ConAgent / ReviewAgent / SummaryAgent / UserFilterTools를 직접 사용하세요.
+    """
+
+    def __init__(self, vector_client, openai_client: OpenAI,
+                 model_key: str = "ko-sroberta", llm_model: str = "gpt-4o-mini", **kwargs):
+        self.pro_agent     = ProAgent(openai_client, vector_client, model_key, llm_model)
+        self.con_agent     = ConAgent(openai_client, vector_client, model_key, llm_model)
+        self.review_agent  = ReviewAgent(openai_client, llm_model)
+        self.summary_agent = SummaryAgent(openai_client, llm_model)
+        self.user_filter   = UserFilterTools(openai_client, vector_client, llm_model)
+        # 하위 호환용 속성
+        self.vector_client = vector_client
+        self.openai_client = openai_client
+        self.model_key     = model_key
+        self.llm_model     = llm_model
+
+    def search_evidence(self, query: str, **kwargs) -> List[Dict]:
+        return _search_evidence(query, self.vector_client, self.openai_client, self.model_key)
+
+    def check_ai_bias(self, speech: str) -> Dict:
+        return self.review_agent.review(speech)
+
+    def check_user_input(self, user_input: str, policy_title: str) -> Dict:
+        return self.user_filter.check(user_input, policy_title)
 
     def format_sources_text(self, sources: List[Dict]) -> str:
         return _format_sources(sources)

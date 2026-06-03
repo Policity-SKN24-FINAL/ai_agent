@@ -61,7 +61,14 @@ from .nodes import (
     route_decision,
 )
 from .state import DebateState, make_initial_state
-from .tools import DebateTools
+from .tools import (
+    ConAgent,
+    DebateTools,
+    ProAgent,
+    ReviewAgent,
+    SummaryAgent,
+    UserFilterTools,
+)
 
 
 def build_debate_graph(
@@ -82,23 +89,31 @@ def build_debate_graph(
     openai_client    : OpenAI 클라이언트
     engine           : SQLAlchemy engine (None이면 RDB 저장 스킵)
     model_key        : 임베딩 모델 키
-    strategy         : 청킹 전략
+    strategy         : 청킹 전략 (현재 미사용, 하위 호환용)
     llm_model        : LLM 모델명
     checkpoint_path  : SQLite checkpoint 파일 경로
 
     Returns
     -------
-    (compiled_graph, debate_tools)
+    (compiled_graph, debate_tools)   — debate_tools는 하위 호환용 DebateTools 인스턴스
     """
 
-    # ── 툴 & 노드 생성 ──────────────────────────────────────────────────
-    tools = DebateTools(
+    # ── 에이전트 생성 ────────────────────────────────────────────────────
+    pro_agent     = ProAgent(openai_client, vector_client, model_key, llm_model)
+    con_agent     = ConAgent(openai_client, vector_client, model_key, llm_model)
+    review_agent  = ReviewAgent(openai_client, llm_model)
+    summary_agent = SummaryAgent(openai_client, llm_model)
+    user_filter   = UserFilterTools(openai_client, vector_client, llm_model)
+
+    nodes = make_nodes(pro_agent, con_agent, review_agent, summary_agent, user_filter, engine)
+
+    # 하위 호환용 (반환값으로 debate_tools를 사용하는 기존 코드 대비)
+    debate_tools = DebateTools(
         vector_client=vector_client,
         openai_client=openai_client,
         model_key=model_key,
         llm_model=llm_model,
     )
-    nodes = make_nodes(tools, openai_client, engine)
 
     # ── 그래프 정의 ──────────────────────────────────────────────────────
     graph = StateGraph(DebateState)
@@ -195,4 +210,4 @@ def build_debate_graph(
         interrupt_before=["user_turn", "user_choice"],  # 사용자 입력 필요 지점에서 중단
     )
 
-    return compiled, tools
+    return compiled, debate_tools

@@ -65,6 +65,10 @@ class DebateState(TypedDict):
     pro_extra_count: int   # 찬성 라운드 추가 토론 횟수 (최대 2)
     con_extra_count: int   # 반대 라운드 추가 토론 횟수 (최대 2)
 
+    # ── 논거 추적 (중복 방지) ─────────────────────────────────────────────
+    pro_used_arguments: List[str]   # ProAgent가 사용한 핵심 논거 누적 리스트
+    con_used_arguments: List[str]   # ConAgent가 사용한 핵심 논거 누적 리스트
+
     # ── 사용자 입력 ──────────────────────────────────────────────────────
     user_input: Optional[str]                                         # 사용자가 입력한 텍스트
     user_input_valid: Optional[bool]                                  # 유효성 검사 결과
@@ -104,6 +108,8 @@ def make_initial_state(
         regenerate_speaker=None,
         pro_extra_count=0,
         con_extra_count=0,
+        pro_used_arguments=[],
+        con_used_arguments=[],
         user_input=None,
         user_input_valid=None,
         user_input_warning=None,
