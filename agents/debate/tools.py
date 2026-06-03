@@ -114,6 +114,32 @@ def _search_evidence(query: str, vector_client, openai_client: OpenAI,
 # ProAgent — 찬성 측 발언 생성
 # ════════════════════════════════════════════════════════════════════════════
 
+def _build_rag_query(policy_title: str, stance: str, msg_type: str,
+                     history: list) -> str:
+    """
+    발언 유형·진영·이전 이력에 맞는 동적 RAG 쿼리 생성.
+    position/argument: 진영 관점 키워드 추가
+    rebuttal/response: 상대 직전 발언 핵심 내용 반영
+    """
+    stance_hint = {
+        "pro": "찬성 지지 긍정 효과 필요성",
+        "con": "반대 반론 문제점 부작용 우려",
+    }.get(stance, "")
+
+    if msg_type in ("rebuttal", "response", "extra_rebuttal", "extra_response"):
+        # 상대 직전 발언 앞부분을 쿼리에 포함 → 반박 대상과 관련된 문서 검색
+        opponent = "con" if stance == "pro" else "pro"
+        for msg in reversed(history):
+            if msg["participant"] == opponent:
+                opponent_snippet = msg["content"][:150]
+                return f"{policy_title} {opponent_snippet}"
+        # 상대 발언 없으면 진영 힌트로
+        return f"{policy_title} {stance_hint}"
+
+    # position / argument: 진영 관점 키워드 포함
+    return f"{policy_title} {stance_hint}"
+
+
 def _build_history(messages: list) -> str:
     """공유 이력 텍스트 생성 (최근 8개)."""
     lines = []
@@ -203,8 +229,10 @@ class ProAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
-        sources        = _search_evidence(policy.get("title", ""), self.vector_client,
-                                          self.openai_client, self.model_key)
+        query   = _build_rag_query(policy.get("title", ""), "pro", msg_type, history)
+        sources = _search_evidence(query, self.vector_client,
+                                   self.openai_client, self.model_key)
+        logger.info(f"[ProAgent RAG] query={query[:80]}")
         evidence_text  = _format_sources(sources)
         prompt_kwargs  = {
             "policy_title":      policy.get("title", ""),
@@ -247,8 +275,10 @@ class ConAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
-        sources        = _search_evidence(policy.get("title", ""), self.vector_client,
-                                          self.openai_client, self.model_key)
+        query   = _build_rag_query(policy.get("title", ""), "con", msg_type, history)
+        sources = _search_evidence(query, self.vector_client,
+                                   self.openai_client, self.model_key)
+        logger.info(f"[ConAgent RAG] query={query[:80]}")
         evidence_text  = _format_sources(sources)
         prompt_kwargs  = {
             "policy_title":      policy.get("title", ""),
