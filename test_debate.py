@@ -130,7 +130,7 @@ def test_ai_vs_ai():
     model_key = os.getenv("EMBED_MODEL_KEY", "ko-sroberta")
     model_key = _model_key_map.get(model_key, model_key)
 
-    graph, _ = build_debate_graph(
+    graph, debate_tools = build_debate_graph(
         vector_client=qdrant_client,
         openai_client=openai_client,
         model_key=model_key,
@@ -152,40 +152,144 @@ def test_ai_vs_ai():
     t0 = time.time()
     t_last = t0
     printed_count = 0
-    result = None
+    messages = []
 
-    for event in graph.stream(state, config=config, stream_mode="values"):
-        messages = event.get("messages", [])
-        while printed_count < len(messages):
-            now   = time.time()
-            dt    = now - t_last
-            t_last = now
-            msg   = messages[printed_count]
-            side  = "✅ 찬성" if msg.get("participant") == "pro" else "❌ 반대"
-            mtype = TYPE_LABEL.get(msg.get("msg_type", ""), msg.get("msg_type", ""))
-            print(f"\n[{printed_count+1:02d}] {side}  ·  {mtype}  ({dt:.1f}s)", flush=True)
-            print(SEP, flush=True)
-            for line in textwrap.wrap(msg.get("content", ""), width=80):
-                print(f"  {line}", flush=True)
-            sys.stdout.flush()
-            printed_count += 1
-        result = event
+    # ── 발언 출력 헬퍼 ────────────────────────────────────────────────────
+    def _stream_and_print(input_state):
+        nonlocal printed_count, t_last, messages
+        for event in graph.stream(input_state, config=config, stream_mode="values"):
+            msgs = event.get("messages", [])
+            while printed_count < len(msgs):
+                now    = time.time()
+                dt     = now - t_last
+                t_last = now
+                msg    = msgs[printed_count]
+                side   = "✅ 찬성" if msg.get("participant") == "pro" else "❌ 반대"
+                mtype  = TYPE_LABEL.get(msg.get("msg_type", ""), msg.get("msg_type", ""))
+                print(f"\n[{printed_count+1:02d}] {side}  ·  {mtype}  ({dt:.1f}s)", flush=True)
+                print(SEP, flush=True)
+                for line in textwrap.wrap(msg.get("content", ""), width=80):
+                    print(f"  {line}", flush=True)
+                sys.stdout.flush()
+                printed_count += 1
+            messages = msgs
+
+    # ── 첫 실행 (입장 제시 + pro_round까지) ──────────────────────────────
+    _stream_and_print(state)
+
+    # ── user_choice 인터럽트 처리 루프 ───────────────────────────────────
+    while True:
+        snap = graph.get_state(config)
+        if not snap.next:
+            break
+
+        if "user_choice" in snap.next:
+            cur      = snap.values
+            round_   = cur.get("current_round", 1)
+            # 마지막 발언으로 현재 라운드 판별
+            last_msgs = [m for m in cur.get("messages", [])
+                         if m["msg_type"] in ("argument", "rebuttal", "response")]
+            if last_msgs:
+                last_p = last_msgs[-1]["participant"]
+                stage_kr = "찬성 세부주장" if last_p == "pro" else "반대 세부주장"
+            else:
+                stage_kr = "찬성 세부주장"
+
+            pro_extra  = cur.get("pro_extra_count", 0)
+            con_extra  = cur.get("con_extra_count", 0)
+            extra_used = pro_extra if stage_kr == "찬성 세부주장" else con_extra
+            extra_avail = extra_used < 2
+
+            next_label = "다음 턴" if round_ < 3 else ("반대 세부주장 라운드" if stage_kr == "찬성 세부주장" else "주장 다지기")
+
+            print(f"\n{SEP2}")
+            print(f"  [{stage_kr} 라운드 — {round_}턴 종료] 사용자 선택 (추가토론 {extra_used}/2회 사용)")
+            print(SEP2)
+            print(f"  next     → {next_label}")
+            if extra_avail:
+                print("  extra    → 추가 토론 요청")
+            print("  question → AI에게 질문")
+            choice = input("선택: ").strip().lower()
+
+            if choice not in ("next", "extra", "question"):
+                choice = "next"
+
+            if choice == "question":
+                q_text = input("질문 내용: ").strip()
+                if not q_text:
+                    continue
+
+                # 혐오/주제이탈 필터
+                filter_result = debate_tools.check_user_input(q_text, policy["title"])
+                if not filter_result["passed"]:
+                    print(f"\n⚠️  {filter_result['message']}")
+                    continue
+
+                q_target = input("질문 대상 [pro/con] 기본=pro: ").strip().lower()
+                if q_target not in ("pro", "con"):
+                    q_target = "pro"
+
+                # 그래프 외부에서 에이전트 직접 호출
+                cur_msgs  = graph.get_state(config).values.get("messages", [])
+                agent     = debate_tools.pro_agent if q_target == "pro" else debate_tools.con_agent
+                answer, _, _ = agent.generate(
+                    policy     = policy,
+                    msg_type   = "question_ans",
+                    history    = cur_msgs,
+                    difficulty = "hard",
+                )
+                side = "✅ 찬성" if q_target == "pro" else "❌ 반대"
+                print(f"\n{side}  ·  질문답변", flush=True)
+                print(SEP, flush=True)
+                for line in textwrap.wrap(answer, width=80):
+                    print(f"  {line}", flush=True)
+            elif choice == "extra" and extra_avail:
+                graph.update_state(config, {"user_action": "extra"})
+                _stream_and_print(None)
+            else:
+                graph.update_state(config, {"user_action": "next"})
+                _stream_and_print(None)
+        else:
+            break
 
     elapsed = time.time() - t0
     print(f"\n{SEP2}")
     print(f"  완료 ({elapsed:.0f}초) | 발언 {printed_count}개")
     print(SEP2)
 
-    summary = result.get("summary", {})
+    # ── 주장 다지기 출력 ─────────────────────────────────────────────────
+    final   = graph.get_state(config).values
+    summary = {}
+    for msg in reversed(final.get("messages", [])):
+        if msg.get("msg_type") == "summary":
+            import json as _json
+            try:
+                summary = _json.loads(msg["content"])
+            except Exception:
+                pass
+            break
+
     if summary:
         print(f"\n{SEP2}\n  주장 다지기\n{SEP2}")
-        print(f"\n[전체 요약]\n  {summary.get('overview','')}")
-        print("\n[찬성]")
-        for a in summary.get("pro_summary", {}).get("key_arguments", []):
-            print(f"  • {a}")
-        print("\n[반대]")
-        for a in summary.get("con_summary", {}).get("key_arguments", []):
-            print(f"  • {a}")
+        print(f"\n[전체 요약]")
+        for line in textwrap.wrap(summary.get("overview", ""), width=78):
+            print(f"  {line}")
+
+        for side_key, label in [("pro_summary", "찬성"), ("con_summary", "반대")]:
+            s = summary.get(side_key, {})
+            print(f"\n{'─'*32} {label} {'─'*32}")
+            if s.get("key_arguments"):
+                print("  [핵심 주장]")
+                for a in s["key_arguments"]:
+                    print(f"    • {a}")
+            if s.get("key_evidence"):
+                print("  [주요 근거]")
+                for e in s["key_evidence"]:
+                    print(f"    • {e}")
+            if s.get("key_rebuttals"):
+                print("  [주요 반박]")
+                for r in s["key_rebuttals"]:
+                    print(f"    • {r}")
 
     Path("./output").mkdir(exist_ok=True)
     Path("./output/test_ai_vs_ai.json").write_text(

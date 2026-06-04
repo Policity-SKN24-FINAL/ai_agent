@@ -239,14 +239,8 @@ def make_nodes(
                 updates["current_speaker"]   = next_spk
 
             elif step == "response":
-                if round_ < MAX_ROUND_TURNS:
-                    updates["current_round"]     = round_ + 1
-                    updates["current_turn_step"] = "argument"
-                    updates["current_speaker"]   = (
-                        "user" if mode == "ai_vs_user" and user_stance == lead else lead
-                    )
-                else:
-                    updates["current_stage"] = "user_choice"
+                # 매 턴 종료 후 user_choice로 (턴 번호는 current_round에 유지)
+                updates["current_stage"] = "user_choice"
 
         return updates
 
@@ -299,19 +293,35 @@ def make_nodes(
         last_stage = _infer_last_round_stage(state)
 
         if action == "next":
-            if last_stage == "pro_round":
-                lead_speaker = (
-                    "user" if state["mode"] == "ai_vs_user" and state.get("user_stance") == "con"
-                    else "con"
-                )
+            current_round = state.get("current_round", 1)
+            mode          = state.get("mode", "ai_vs_ai")
+            user_stance   = state.get("user_stance")
+
+            if current_round < MAX_ROUND_TURNS:
+                # 턴 1·2 종료: 다음 턴으로 이동 (같은 라운드 유지)
+                lead = "pro" if last_stage == "pro_round" else "con"
+                next_spk = "user" if mode == "ai_vs_user" and user_stance == lead else lead
                 return {
-                    "current_stage":     "con_round",
-                    "current_round":     1,
+                    "current_stage":     last_stage,
+                    "current_round":     current_round + 1,
                     "current_turn_step": "argument",
-                    "current_speaker":   lead_speaker,
+                    "current_speaker":   next_spk,
                     "user_action":       None,
                 }
-            return {"current_stage": "summary", "user_action": None}
+            else:
+                # 턴 3 종료: 다음 라운드 또는 주장 다지기로 이동
+                if last_stage == "pro_round":
+                    lead_speaker = (
+                        "user" if mode == "ai_vs_user" and user_stance == "con" else "con"
+                    )
+                    return {
+                        "current_stage":     "con_round",
+                        "current_round":     1,
+                        "current_turn_step": "argument",
+                        "current_speaker":   lead_speaker,
+                        "user_action":       None,
+                    }
+                return {"current_stage": "summary", "user_action": None}
 
         if action == "extra":
             extra_key = "pro_extra_count" if last_stage == "pro_round" else "con_extra_count"
