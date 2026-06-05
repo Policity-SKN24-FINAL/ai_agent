@@ -1,9 +1,28 @@
+"""
+agents/card_generation/policy/graph.py
+
+병렬 카드 생성 그래프 (Send API 기반)
+
+흐름:
+  extract_facts → generate_summary → fan_out
+                                       ↓
+                    ┌──────────────────┼──────────────────┐
+               [core branch]     [pro branch]      [con branch]
+               generate_core    generate_pros    generate_cons
+                    ↓                ↓                ↓
+              bias_check_core   bias_check_pro   bias_check_con
+               (ML 분류기)     (Constitutional) (Constitutional)
+                    └──────────────────┼──────────────────┘
+                                       ↓  (parallel_results 누적)
+                                   assemble → save
+"""
 import logging
 from typing import Dict, List, Optional
 
 from openai import OpenAI
 from qdrant_client import QdrantClient
 from langgraph.graph import StateGraph, END, START
+from langgraph.types import Send
 
 from .state import PolicyCardState
 from .nodes import NodeManager
@@ -29,27 +48,19 @@ class PolicyCardGenerator:
         save: bool = False,
     ) -> Optional[Dict]:
         initial: PolicyCardState = {
-            "source":                source,
-            "related_articles":      related_articles or [],
-            "card_type":             card_type,
-            "policy_facts":          {},
-            "article_facts":         [],
-            "summary":               {},
-            "core_content":          "",
-            "discussion_question":   "",
-            "core_retry":            0,
-            "core_passed":           False,
-            "core_feedback":         "",
-            "perspectives":          [],
-            "perspectives_retry":    0,
-            "perspectives_passed":   False,
-            "perspectives_feedback": "",
-            "bias_log":              {},
-            "bias_skip_card":        False,
-            "save_to_db":            save,
-            "card_data":             None,
-            "card_id":               None,
-            "error":                 None,
+            "source":           source,
+            "related_articles": related_articles or [],
+            "card_type":        card_type,
+            "policy_facts":     {},
+            "article_facts":    [],
+            "summary":          {},
+            "parallel_results": [],
+            "bias_log":         {},
+            "bias_skip_card":   False,
+            "save_to_db":       save,
+            "card_data":        None,
+            "card_id":          None,
+            "error":            None,
         }
         result = self.graph.invoke(initial)
 
@@ -67,23 +78,42 @@ class PolicyCardGenerator:
         g  = StateGraph(PolicyCardState)
         nm = self.node_manager
 
+        # ── 공통 노드 ────────────────────────────────────────────────────────
         g.add_node("extract_facts",    nm.extract_facts_node)
         g.add_node("generate_summary", nm.generate_summary_node)
-        g.add_node("generate_core",    nm.generate_core_node)
-        g.add_node("generate_pros",    nm.generate_pros_node)
-        g.add_node("generate_cons",    nm.generate_cons_node)
-        g.add_node("assemble",         nm.assemble_node)
-        g.add_node("save",             nm.save_node)
 
+        # ── 병렬 브랜치 노드 ─────────────────────────────────────────────────
+        g.add_node("run_core_branch", nm.run_core_branch)   # core 생성 + 편향 검사
+        g.add_node("run_pro_branch",  nm.run_pro_branch)    # 찬성 생성 + 편향 검사
+        g.add_node("run_con_branch",  nm.run_con_branch)    # 반대 생성 + 편향 검사
+
+        # ── 조립 / 저장 ──────────────────────────────────────────────────────
+        g.add_node("assemble", nm.assemble_node)
+        g.add_node("save",     nm.save_node)
+
+        # ── 엣지 ─────────────────────────────────────────────────────────────
         g.add_edge(START, "extract_facts")
+
         g.add_conditional_edges(
             "extract_facts",
             lambda s: END if s.get("error") else "generate_summary",
         )
-        g.add_edge("generate_summary", "generate_core")
-        g.add_edge("generate_core",    "generate_pros")
-        g.add_edge("generate_pros",    "generate_cons")
-        g.add_edge("generate_cons",    "assemble")
+
+        # generate_summary → 3개 브랜치 팬아웃 (Send API)
+        g.add_conditional_edges(
+            "generate_summary",
+            lambda s: [
+                Send("run_core_branch", {**s, "_branch": "core"}),
+                Send("run_pro_branch",  {**s, "_branch": "pro"}),
+                Send("run_con_branch",  {**s, "_branch": "con"}),
+            ],
+        )
+
+        # 각 브랜치 → assemble (parallel_results reducer로 자동 수집)
+        g.add_edge("run_core_branch", "assemble")
+        g.add_edge("run_pro_branch",  "assemble")
+        g.add_edge("run_con_branch",  "assemble")
+
         g.add_conditional_edges(
             "assemble",
             lambda s: "save" if s.get("save_to_db") and not s.get("error") else END,

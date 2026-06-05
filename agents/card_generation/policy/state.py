@@ -1,4 +1,6 @@
-from typing import Dict, List, Optional, TypedDict
+from typing import Annotated, Dict, List, Optional, TypedDict
+import operator
+
 
 class PolicyCardState(TypedDict, total=False):
     # ── 입력 ──────────────────────────────────────────────────────────────────
@@ -13,21 +15,12 @@ class PolicyCardState(TypedDict, total=False):
     # ── SUMMARY 탭 ────────────────────────────────────────────────────────────
     summary:          Dict
 
-    # ── CORE 탭 (작성 및 평가) ───────────────────────────────────────────────
-    core_content:     str
-    discussion_question: str
-    core_retry:       int
-    core_passed:      bool
-    core_feedback:    str 
-
-    # ── OPINION 탭 (작성 및 평가) ────────────────────────────────────────────
-    perspectives:           List[Dict]
-    perspectives_retry:     int
-    perspectives_passed:    bool
-    perspectives_feedback:  str
+    # ── 병렬 생성 결과 수집 (Send API — reducer로 합산) ──────────────────────
+    # 각 브랜치(core / pro / con)가 완료되면 여기에 누적
+    parallel_results: Annotated[List[Dict], operator.add]
 
     # ── 편향 로그 ─────────────────────────────────────────────────────────────
-    bias_log:         Dict
+    bias_log:         Annotated[Dict, lambda a, b: {**a, **b}]
 
     # ── 제어 ──────────────────────────────────────────────────────────────────
     bias_skip_card:   bool

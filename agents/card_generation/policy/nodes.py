@@ -1,6 +1,16 @@
+"""
+agents/card_generation/policy/nodes.py (병렬 구조)
+
+변경사항:
+  - run_core_branch: core 생성 + KR-ELECTRA 편향 검사 (최대 2회 재시도)
+  - run_pro_branch:  찬성 생성 + Constitutional AI 편향 검사 (최대 2회 재시도)
+  - run_con_branch:  반대 생성 + Constitutional AI 편향 검사 (최대 2회 재시도)
+  - 각 브랜치 독립적으로 재시도 → parallel_results에 결과 수집
+  - assemble_node: parallel_results에서 core/pro/con 조립
+"""
 import json
 import logging
-from typing import Dict, TypedDict
+from typing import Dict, List, TypedDict
 
 from openai import OpenAI
 from qdrant_client import QdrantClient
@@ -8,7 +18,7 @@ from langgraph.graph import StateGraph, END, START
 
 from config import LLM_MODEL, LLM_MODEL_FAST
 from utils import llm
-from db.qdrant_upload import upsert_card
+from db.retriever import upsert_card
 
 from .state import PolicyCardState
 from .prompts import (
@@ -19,8 +29,11 @@ from .prompts import (
     CONS_PROMPT, CONS_SUPERVISOR_PROMPT,
 )
 from .tools import web_search
+from agents.bias_check import BiasClassifier, check_content_bias, check_ai_bias
 
 logger = logging.getLogger(__name__)
+
+MAX_RETRY = 2
 
 
 def _log(msg: str) -> None:
@@ -43,7 +56,8 @@ class SubTeamState(TypedDict, total=False):
 # NodeManager
 # ══════════════════════════════════════════════════════════════════════════════
 class NodeManager:
-    def __init__(self, qdrant_client: QdrantClient, openai_client: OpenAI, model_key: str = "large"):
+    def __init__(self, qdrant_client: QdrantClient, openai_client: OpenAI,
+                 model_key: str = "large"):
         self.qdrant_client = qdrant_client
         self.client        = openai_client
         self.model_key     = model_key
@@ -64,12 +78,14 @@ class NodeManager:
             generator_fn=self._cons_generator,
         )
 
-    # ─── 공용 서브그래프 빌더 ─────────────────────────────────────────────────
+        # KR-ELECTRA 편향 분류기 (core_content 검사용)
+        self.classifier = BiasClassifier("BarryKim34/kr-electra-political-bias")
+
+    # ── 공용 서브그래프 빌더 ─────────────────────────────────────────────────
     def _build_team(self, supervisor_fn, generator_fn, searcher_fn=None) -> StateGraph:
         team = StateGraph(SubTeamState)
         team.add_node("Supervisor", supervisor_fn)
         team.add_node("Generator",  generator_fn)
-
         team.add_edge(START, "Generator")
         team.add_edge("Generator", "Supervisor")
 
@@ -87,10 +103,8 @@ class NodeManager:
                 lambda s: s.get("next_worker", "FINISH"),
                 {"GENERATE": "Generator", "FINISH": END},
             )
-
         return team.compile()
 
-    # ─── 공용 Supervisor 호출 헬퍼 ───────────────────────────────────────────
     def _call_supervisor(self, prompt: str) -> Dict:
         try:
             raw = llm(
@@ -103,12 +117,10 @@ class NodeManager:
                 "supervisor_feedback": res.get("feedback", ""),
             }
         except Exception as e:
-            _log(f"⚠️  Supervisor 파싱 실패, FINISH로 처리: {e}")
+            _log(f"⚠️  Supervisor 파싱 실패: {e}")
             return {"next_worker": "FINISH", "supervisor_feedback": ""}
 
-    # ══════════════════════════════════════════════════════════════════════════
-    # CORE 팀
-    # ══════════════════════════════════════════════════════════════════════════
+    # ── CORE 서브그래프 ───────────────────────────────────────────────────────
     def _core_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 3:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
@@ -133,7 +145,7 @@ class NodeManager:
         }
 
     def _core_generator(self, state: SubTeamState) -> Dict:
-        prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
+        prompt = (f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" if state.get('supervisor_feedback') else "") + \
                  CORE_PROMPT.format(
                      policy_facts   = state.get("policy_facts", ""),
                      article_facts  = state.get("article_facts", ""),
@@ -150,9 +162,7 @@ class NodeManager:
             _log(f"⚠️  CORE Generator 실패: {e}")
             return {"draft": "{}", "loop_count": state.get("loop_count", 0) + 1}
 
-    # ══════════════════════════════════════════════════════════════════════════
-    # PROS 팀
-    # ══════════════════════════════════════════════════════════════════════════
+    # ── PROS 서브그래프 ───────────────────────────────────────────────────────
     def _pros_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 2:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
@@ -165,7 +175,7 @@ class NodeManager:
         return result
 
     def _pros_generator(self, state: SubTeamState) -> Dict:
-        prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
+        prompt = (f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" if state.get('supervisor_feedback') else "") + \
                  PROS_PROMPT.format(
                      policy_facts  = state.get("policy_facts", ""),
                      article_facts = state.get("article_facts", ""),
@@ -181,9 +191,7 @@ class NodeManager:
             _log(f"⚠️  PROS Generator 실패: {e}")
             return {"draft": "{}", "loop_count": state.get("loop_count", 0) + 1}
 
-    # ══════════════════════════════════════════════════════════════════════════
-    # CONS 팀
-    # ══════════════════════════════════════════════════════════════════════════
+    # ── CONS 서브그래프 ───────────────────────────────────────────────────────
     def _cons_supervisor(self, state: SubTeamState) -> Dict:
         if state.get("loop_count", 0) >= 3:
             return {"next_worker": "FINISH", "supervisor_feedback": "최대 반복 도달"}
@@ -208,7 +216,7 @@ class NodeManager:
         }
 
     def _cons_generator(self, state: SubTeamState) -> Dict:
-        prompt = f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" + \
+        prompt = (f"[지시사항]: {state.get('supervisor_feedback', '')}\n\n" if state.get('supervisor_feedback') else "") + \
                  CONS_PROMPT.format(
                      policy_facts   = state.get("policy_facts", ""),
                      article_facts  = state.get("article_facts", ""),
@@ -226,12 +234,12 @@ class NodeManager:
             return {"draft": "{}", "loop_count": state.get("loop_count", 0) + 1}
 
     # ══════════════════════════════════════════════════════════════════════════
-    # 메인 그래프 노드들
+    # 공통 노드
     # ══════════════════════════════════════════════════════════════════════════
+
     def extract_facts_node(self, state: PolicyCardState) -> Dict:
         source   = state.get("source", {})
         doc_text = json.dumps(source, ensure_ascii=False, default=str)[:5000]
-
         try:
             policy_facts = json.loads(llm(
                 [{"role": "user", "content": EXTRACT_POLICY_PROMPT.format(policy_doc=doc_text)}],
@@ -270,80 +278,222 @@ class NodeManager:
         except Exception:
             return {"summary": {}}
 
-    def generate_core_node(self, state: PolicyCardState) -> Dict:
-        _log("🚀 [generate_core] Core 팀 서브그래프 시작")
-        initial: SubTeamState = {
-            "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
-            "article_facts":       json.dumps(state.get("article_facts", []), ensure_ascii=False),
-            "search_context":      "",
-            "draft":               "",
-            "next_worker":         "",
-            "supervisor_feedback": "",
-            "loop_count":          0,
-        }
-        final = self.core_team.invoke(initial, {"recursion_limit": 20})
-        try:
-            data = json.loads(final.get("draft", "{}"))
-            core = data.get("core_content", "")
-            _log(f"✅ [generate_core] 완료: {len(core)}자")
-            return {
-                "core_content":        core,
-                "discussion_question": data.get("discussion_question", ""),
+    # ══════════════════════════════════════════════════════════════════════════
+    # 병렬 브랜치 노드 (Send API로 호출됨)
+    # 각 브랜치는 독립적으로 생성 + 편향 검사 + 재시도 수행
+    # 완료 후 parallel_results에 결과를 담아 반환
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def run_core_branch(self, state: PolicyCardState) -> Dict:
+        """
+        core_content 생성 + KR-ELECTRA 편향 검사 브랜치.
+        재시도 최대 MAX_RETRY회. 초과 시 skipped=True.
+        """
+        policy_facts_str  = json.dumps(state.get("policy_facts", {}), ensure_ascii=False)
+        article_facts_str = json.dumps(state.get("article_facts", []), ensure_ascii=False)
+        feedback          = ""
+
+        for attempt in range(MAX_RETRY + 1):
+            _log(f"🚀 [core_branch] 생성 시도 {attempt+1}/{MAX_RETRY+1}")
+            initial: SubTeamState = {
+                "policy_facts":        policy_facts_str,
+                "article_facts":       article_facts_str,
+                "search_context":      "",
+                "draft":               "",
+                "next_worker":         "",
+                "supervisor_feedback": feedback,
+                "loop_count":          0,
             }
-        except Exception:
-            return {"core_content": "", "discussion_question": ""}
+            final = self.core_team.invoke(initial, {"recursion_limit": 20})
+            try:
+                data = json.loads(final.get("draft", "{}"))
+                core = data.get("core_content", "")
+            except Exception:
+                core = ""
 
-    def generate_pros_node(self, state: PolicyCardState) -> Dict:
-        _log("🚀 [generate_pros] Pros 팀 서브그래프 시작")
-        initial: SubTeamState = {
-            "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
-            "article_facts":       json.dumps(state.get("article_facts", []), ensure_ascii=False),
-            "search_context":      "",
-            "draft":               "",
-            "next_worker":         "",
-            "supervisor_feedback": "",
-            "loop_count":          0,
-        }
-        final = self.pros_team.invoke(initial, {"recursion_limit": 10})
-        try:
-            data = json.loads(final.get("draft", "{}"))
-            argument = data.get("argument", "")
-            _log(f"✅ [generate_pros] 완료: {len(argument)}자")
-            return {"perspectives": [{"stance": "찬성", "argument": argument}]}
-        except Exception:
-            return {"perspectives": []}
+            if not core:
+                _log("⚠️  [core_branch] core_content 없음")
+                break
 
-    def generate_cons_node(self, state: PolicyCardState) -> Dict:
-        _log("🚀 [generate_cons] Cons 팀 서브그래프 시작")
-        initial: SubTeamState = {
-            "policy_facts":        json.dumps(state.get("policy_facts", {}), ensure_ascii=False),
-            "article_facts":       json.dumps(state.get("article_facts", []), ensure_ascii=False),
-            "search_context":      "",
-            "draft":               "",
-            "next_worker":         "",
-            "supervisor_feedback": "",
-            "loop_count":          0,
+            # 편향 검사 (KR-ELECTRA)
+            result = check_content_bias(core, self.classifier)
+            _log(f"🔍 [core_branch] bias label={result['label']} conf={result['confidence']}")
+
+            if result["passed"]:
+                _log(f"✅ [core_branch] 통과 (attempt={attempt+1})")
+                return {
+                    "parallel_results": [{"type": "core", "skipped": False,
+                                          "core_content":        core,
+                                          "discussion_question": data.get("discussion_question", "")}],
+                    "bias_log": {"core": result},
+                }
+
+            if attempt >= MAX_RETRY:
+                _log(f"🚫 [core_branch] 재시도 초과 → skipped")
+                break
+
+            feedback = (
+                f"core_content가 '{result['label']}' 성향으로 판단됨 "
+                f"(확신도 {result['confidence']}/10). "
+                "특정 정치 성향 없이 사실 중심으로 재작성하세요."
+            )
+
+        return {
+            "parallel_results": [{"type": "core", "skipped": True,
+                                   "core_content": "", "discussion_question": ""}],
+            "bias_log": {"core": {"passed": False}},
         }
-        final = self.cons_team.invoke(initial, {"recursion_limit": 20})
-        try:
-            data = json.loads(final.get("draft", "{}"))
-            argument = data.get("argument", "")
-            _log(f"✅ [generate_cons] 완료: {len(argument)}자")
-            current = list(state.get("perspectives", []))
-            current.append({"stance": "반대", "argument": argument})
-            return {"perspectives": current}
-        except Exception:
-            return {}
+
+    def run_pro_branch(self, state: PolicyCardState) -> Dict:
+        """
+        찬성 의견 생성 + Constitutional AI 편향 검사 브랜치.
+        재시도 최대 MAX_RETRY회. 초과 시 skipped=True.
+        """
+        policy_facts_str  = json.dumps(state.get("policy_facts", {}), ensure_ascii=False)
+        article_facts_str = json.dumps(state.get("article_facts", []), ensure_ascii=False)
+        feedback          = ""
+
+        for attempt in range(MAX_RETRY + 1):
+            _log(f"🚀 [pro_branch] 생성 시도 {attempt+1}/{MAX_RETRY+1}")
+            initial: SubTeamState = {
+                "policy_facts":        policy_facts_str,
+                "article_facts":       article_facts_str,
+                "search_context":      "",
+                "draft":               "",
+                "next_worker":         "",
+                "supervisor_feedback": feedback,
+                "loop_count":          0,
+            }
+            final    = self.pros_team.invoke(initial, {"recursion_limit": 10})
+            try:
+                data     = json.loads(final.get("draft", "{}"))
+                argument = data.get("argument", "")
+            except Exception:
+                argument = ""
+
+            if not argument:
+                _log("⚠️  [pro_branch] argument 없음")
+                break
+
+            # 편향 검사 (Constitutional AI)
+            result = check_ai_bias(argument, self.client, llm_model="gpt-4o-mini")
+            _log(f"🔍 [pro_branch] bias passed={result['passed']}")
+
+            if result["passed"]:
+                _log(f"✅ [pro_branch] 통과 (attempt={attempt+1})")
+                return {
+                    "parallel_results": [{"type": "pro", "skipped": False,
+                                          "argument": argument}],
+                    "bias_log": {"pro": result},
+                }
+
+            if attempt >= MAX_RETRY:
+                _log(f"🚫 [pro_branch] 재시도 초과 → skipped")
+                break
+
+            feedback = (
+                f"찬성 의견이 헌법 제{result.get('violated_article')}조 위반 "
+                f"({result.get('reason', '')}). "
+                "정당·정치세력 평가나 상대 낙인 없이 정책 효과 중심으로 재작성하세요."
+            )
+
+        return {
+            "parallel_results": [{"type": "pro", "skipped": True, "argument": ""}],
+            "bias_log": {"pro": {"passed": False}},
+        }
+
+    def run_con_branch(self, state: PolicyCardState) -> Dict:
+        """
+        반대 의견 생성 + Constitutional AI 편향 검사 브랜치.
+        재시도 최대 MAX_RETRY회. 초과 시 skipped=True.
+        """
+        policy_facts_str  = json.dumps(state.get("policy_facts", {}), ensure_ascii=False)
+        article_facts_str = json.dumps(state.get("article_facts", []), ensure_ascii=False)
+        feedback          = ""
+
+        for attempt in range(MAX_RETRY + 1):
+            _log(f"🚀 [con_branch] 생성 시도 {attempt+1}/{MAX_RETRY+1}")
+            initial: SubTeamState = {
+                "policy_facts":        policy_facts_str,
+                "article_facts":       article_facts_str,
+                "search_context":      "",
+                "draft":               "",
+                "next_worker":         "",
+                "supervisor_feedback": feedback,
+                "loop_count":          0,
+            }
+            final    = self.cons_team.invoke(initial, {"recursion_limit": 20})
+            try:
+                data     = json.loads(final.get("draft", "{}"))
+                argument = data.get("argument", "")
+            except Exception:
+                argument = ""
+
+            if not argument:
+                _log("⚠️  [con_branch] argument 없음")
+                break
+
+            # 편향 검사 (Constitutional AI)
+            result = check_ai_bias(argument, self.client, llm_model="gpt-4o-mini")
+            _log(f"🔍 [con_branch] bias passed={result['passed']}")
+
+            if result["passed"]:
+                _log(f"✅ [con_branch] 통과 (attempt={attempt+1})")
+                return {
+                    "parallel_results": [{"type": "con", "skipped": False,
+                                          "argument": argument}],
+                    "bias_log": {"con": result},
+                }
+
+            if attempt >= MAX_RETRY:
+                _log(f"🚫 [con_branch] 재시도 초과 → skipped")
+                break
+
+            feedback = (
+                f"반대 의견이 헌법 제{result.get('violated_article')}조 위반 "
+                f"({result.get('reason', '')}). "
+                "정당·정치세력 평가나 상대 낙인 없이 정책 문제점 중심으로 재작성하세요."
+            )
+
+        return {
+            "parallel_results": [{"type": "con", "skipped": True, "argument": ""}],
+            "bias_log": {"con": {"passed": False}},
+        }
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # assemble — parallel_results에서 core/pro/con 조립
+    # ══════════════════════════════════════════════════════════════════════════
 
     def assemble_node(self, state: PolicyCardState) -> Dict:
+        results = state.get("parallel_results", [])
+
+        # type별로 인덱싱
+        by_type = {r["type"]: r for r in results}
+
+        core_result = by_type.get("core", {})
+        pro_result  = by_type.get("pro",  {})
+        con_result  = by_type.get("con",  {})
+
+        # skipped인 브랜치가 하나라도 있으면 카드 폐기
+        if core_result.get("skipped") or pro_result.get("skipped") or con_result.get("skipped"):
+            skipped = [k for k, v in by_type.items() if v.get("skipped")]
+            _log(f"🚫 [assemble] 편향 초과 브랜치: {skipped} → 카드 폐기")
+            return {"bias_skip_card": True}
+
         summary = dict(state.get("summary", {}))
-        if state.get("discussion_question"):
-            summary["discussion_question"] = state["discussion_question"]
+        if core_result.get("discussion_question"):
+            summary["discussion_question"] = core_result["discussion_question"]
+
+        perspectives = []
+        if pro_result.get("argument"):
+            perspectives.append({"stance": "찬성", "argument": pro_result["argument"]})
+        if con_result.get("argument"):
+            perspectives.append({"stance": "반대", "argument": con_result["argument"]})
 
         card_data = {
             "SUMMARY": summary,
-            "CORE":    state.get("core_content", ""),
-            "OPINION": state.get("perspectives", []),
+            "CORE":    core_result.get("core_content", ""),
+            "OPINION": perspectives,
             "SOURCE":  {
                 "url":  state.get("source", {}).get("url", ""),
                 "name": state.get("source", {}).get("name", ""),
@@ -353,15 +503,12 @@ class NodeManager:
         return {"card_data": card_data}
 
     def save_node(self, state: PolicyCardState) -> Dict:
-        """Qdrant에 카드 저장. RDB 저장은 Django에서 관리."""
         card_data = state.get("card_data", {})
         if not card_data:
             return {"error": "card_data 없음"}
-
         try:
             card_id = upsert_card(
-                self.qdrant_client,
-                card_data,
+                self.qdrant_client, card_data,
                 state.get("card_type", "POLICY"),
             )
             _log(f"💾 [save] {state.get('card_type')} 카드 #{card_id} Qdrant 저장 완료")
