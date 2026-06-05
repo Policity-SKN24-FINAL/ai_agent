@@ -7,7 +7,7 @@ from qdrant_client import QdrantClient
 
 from config import LLM_MODEL, LLM_MODEL_FAST, MAX_ARTICLES_PER_CARD
 from utils import llm
-from retrieval.retriever import upsert_card
+from db.qdrant_upload import upsert_card
 
 from .state import NewsCardState
 from .prompts import (
