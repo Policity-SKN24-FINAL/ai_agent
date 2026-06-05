@@ -118,8 +118,9 @@ def _build_rag_query(policy_title: str, stance: str, msg_type: str,
                      history: list) -> str:
     """
     발언 유형·진영·이전 이력에 맞는 동적 RAG 쿼리 생성.
-    position/argument: 진영 관점 키워드 추가
+    argument: LLM으로 동적 쿼리 생성 (_generate_argument_query 사용)
     rebuttal/response: 상대 직전 발언 핵심 내용 반영
+    position: 진영 관점 키워드
     """
     stance_hint = {
         "pro": "찬성 지지 긍정 효과 필요성",
@@ -127,16 +128,53 @@ def _build_rag_query(policy_title: str, stance: str, msg_type: str,
     }.get(stance, "")
 
     if msg_type in ("rebuttal", "response", "extra_rebuttal", "extra_response"):
-        # 상대 직전 발언 앞부분을 쿼리에 포함 → 반박 대상과 관련된 문서 검색
         opponent = "con" if stance == "pro" else "pro"
         for msg in reversed(history):
             if msg["participant"] == opponent:
-                opponent_snippet = msg["content"][:150]
-                return f"{policy_title} {opponent_snippet}"
-        # 상대 발언 없으면 진영 힌트로
+                return f"{policy_title} {msg['content'][:150]}"
         return f"{policy_title} {stance_hint}"
 
-    # position / argument: 진영 관점 키워드 포함
+    return f"{policy_title} {stance_hint}"
+
+
+def _generate_argument_query(policy_title: str, stance: str,
+                             used_arguments: list[str],
+                             client: OpenAI, model: str) -> str:
+    """
+    argument 발언 전용 동적 RAG 쿼리 생성.
+    used_arguments가 있으면 LLM 소형 호출로 이미 다룬 논거와 다른 각도의 쿼리 생성.
+    없으면 (첫 턴) 기본 stance_hint 사용.
+    """
+    stance_hint = {
+        "pro": "찬성 지지 긍정 효과 필요성",
+        "con": "반대 반론 문제점 부작용 우려",
+    }.get(stance, "")
+
+    if not used_arguments:
+        return f"{policy_title} {stance_hint}"
+
+    covered   = ", ".join(used_arguments[-6:])
+    stance_kr = "찬성" if stance == "pro" else "반대"
+
+    prompt = (
+        f"정책: {policy_title}\n"
+        f"입장: {stance_kr}\n"
+        f"이미 사용한 논거: {covered}\n\n"
+        "위 논거들과 다른 새로운 관점에서 이 정책을 검색할 키워드를 10단어 이내로 제시하세요.\n"
+        '반드시 JSON 형식으로만: {"query": "검색 키워드"}'
+    )
+    try:
+        result = _llm_json(
+            [{"role": "user", "content": prompt}],
+            client, model=model, max_tokens=60,
+        )
+        query = result.get("query", "").strip()
+        if query:
+            logger.info(f"[동적쿼리] {stance} argument → {query}")
+            return f"{policy_title} {query}"
+    except Exception as e:
+        logger.warning(f"_generate_argument_query 오류: {e}")
+
     return f"{policy_title} {stance_hint}"
 
 
@@ -229,7 +267,13 @@ class ProAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
-        query   = _build_rag_query(policy.get("title", ""), "pro", msg_type, history)
+        if msg_type == "argument":
+            query = _generate_argument_query(
+                policy.get("title", ""), "pro", used_arguments,
+                self.openai_client, self.llm_model,
+            )
+        else:
+            query = _build_rag_query(policy.get("title", ""), "pro", msg_type, history)
         sources = _search_evidence(query, self.vector_client,
                                    self.openai_client, self.model_key)
         logger.info(f"[ProAgent RAG] query={query[:80]}")
@@ -275,7 +319,13 @@ class ConAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
-        query   = _build_rag_query(policy.get("title", ""), "con", msg_type, history)
+        if msg_type == "argument":
+            query = _generate_argument_query(
+                policy.get("title", ""), "con", used_arguments,
+                self.openai_client, self.llm_model,
+            )
+        else:
+            query = _build_rag_query(policy.get("title", ""), "con", msg_type, history)
         sources = _search_evidence(query, self.vector_client,
                                    self.openai_client, self.model_key)
         logger.info(f"[ConAgent RAG] query={query[:80]}")
