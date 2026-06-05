@@ -86,6 +86,24 @@ POLICY_CARDS = {
             "노동자의 파업권을 실질적으로 보장하는 것이 목적이다."
         ),
     },
+    "3": {
+        "id":       2,
+        "title":    "전시작전통제권 전환 추진",
+        "summary_points": [
+            "전시작전통제권을 한미연합사령관(미군)에서 한국군으로 이양",
+            "조건에 기반한 전환(COT): 한국군 핵심군사능력·한반도 안보환경 등 조건 충족 시 이행",
+            "자주국방 실현 및 한미동맹 구조 재편",
+        ],
+        "background": (
+            "전시작전통제권(전작권)은 전시 상황에서 한국군과 주한미군을 지휘·통제하는 권한으로, "
+            "현재 한미연합사령관(미군 대장)이 행사하고 있다. "
+            "한국 정부는 자주국방 강화를 위해 전작권의 한국군 전환을 추진해 왔으나, "
+            "북한의 핵·미사일 위협, 한국군의 독자적 작전수행 능력, "
+            "한반도 안보환경 안정 등 세 가지 조건이 충족되어야 전환이 가능하다는 "
+            "'조건에 기반한 전환(COT)' 원칙에 합의한 상태다. "
+            "전환 시기와 조건 충족 여부를 둘러싸고 자주국방론과 동맹 유지론이 첨예하게 대립하고 있다."
+        ),
+    },
 }
 
 
@@ -121,6 +139,9 @@ def test_ai_vs_ai():
     print(SEP2)
 
     policy = _choose_policy()
+    auto_mode = input("\n자동 진행 모드 (next 자동 선택)? [y/N] 기본=N: ").strip().lower() == "y"
+    if auto_mode:
+        print("✅ 자동 진행 모드 활성화 — 라운드 선택 없이 끝까지 자동 실행합니다.")
     mode = _choose_qdrant_mode()
     openai_client, qdrant_client = _init_clients(mode)
 
@@ -202,14 +223,18 @@ def test_ai_vs_ai():
 
             next_label = "다음 턴" if round_ < 3 else ("반대 세부주장 라운드" if stage_kr == "찬성 세부주장" else "주장 다지기")
 
-            print(f"\n{SEP2}")
-            print(f"  [{stage_kr} 라운드 — {round_}턴 종료] 사용자 선택 (추가토론 {extra_used}/2회 사용)")
-            print(SEP2)
-            print(f"  next     → {next_label}")
-            if extra_avail:
-                print("  extra    → 추가 토론 요청")
-            print("  question → AI에게 질문")
-            choice = input("선택: ").strip().lower()
+            if auto_mode:
+                print(f"\n[자동] {stage_kr} {round_}턴 → next", flush=True)
+                choice = "next"
+            else:
+                print(f"\n{SEP2}")
+                print(f"  [{stage_kr} 라운드 — {round_}턴 종료] 사용자 선택 (추가토론 {extra_used}/2회 사용)")
+                print(SEP2)
+                print(f"  next     → {next_label}")
+                if extra_avail:
+                    print("  extra    → 추가 토론 요청")
+                print("  question → AI에게 질문")
+                choice = input("선택: ").strip().lower()
 
             if choice not in ("next", "extra", "question"):
                 choice = "next"

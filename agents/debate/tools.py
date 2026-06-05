@@ -92,18 +92,19 @@ def _format_sources(results: List[Dict]) -> str:
 
 
 def _search_evidence(query: str, vector_client, openai_client: OpenAI,
-                     model_key: str) -> List[Dict]:
+                     model_key: str, top_k: int = 5) -> List[Dict]:
     try:
         from db.retriever import retrieve_all
+        sub_k = min(top_k, 3)
         return retrieve_all(
             query=query,
             client=vector_client,
             model_key=model_key,
             openai_client=openai_client,
-            top_k=5,
-            news_k=3,
-            policy_k=3,
-            bill_k=3,
+            top_k=top_k,
+            news_k=sub_k,
+            policy_k=sub_k,
+            bill_k=sub_k,
         )
     except Exception as e:
         logger.warning(f"search_evidence 오류: {e}")
@@ -139,43 +140,61 @@ def _build_rag_query(policy_title: str, stance: str, msg_type: str,
 
 def _generate_argument_query(policy_title: str, stance: str,
                              used_arguments: list[str],
-                             client: OpenAI, model: str) -> str:
+                             client: OpenAI, model: str) -> tuple[str, str]:
     """
     argument 발언 전용 동적 RAG 쿼리 생성.
-    used_arguments가 있으면 LLM 소형 호출로 이미 다룬 논거와 다른 각도의 쿼리 생성.
-    없으면 (첫 턴) 기본 stance_hint 사용.
+    (opinion_query, case_query) 튜플 반환.
+    - opinion_query: 분석·의견·칼럼 검색용
+    - case_query   : 실제 판결·사례·현장 사건 검색용
+    used_arguments가 없으면 (첫 턴) 기본 stance_hint 사용.
     """
     stance_hint = {
         "pro": "찬성 지지 긍정 효과 필요성",
         "con": "반대 반론 문제점 부작용 우려",
     }.get(stance, "")
+    default_opinion = f"{policy_title} {stance_hint}"
+    default_case    = f"{policy_title} 판결 사례 현장 현황"
 
-    if not used_arguments:
-        return f"{policy_title} {stance_hint}"
-
-    covered   = ", ".join(used_arguments[-6:])
+    covered   = ", ".join(used_arguments[-6:]) if used_arguments else ""
     stance_kr = "찬성" if stance == "pro" else "반대"
 
     prompt = (
         f"정책: {policy_title}\n"
         f"입장: {stance_kr}\n"
-        f"이미 사용한 논거: {covered}\n\n"
-        "위 논거들과 다른 새로운 관점에서 이 정책을 검색할 키워드를 10단어 이내로 제시하세요.\n"
-        '반드시 JSON 형식으로만: {"query": "검색 키워드"}'
+        + (f"이미 사용한 논거: {covered}\n" if covered else "")
+        + "\n아래 두 가지 검색어를 제시하세요.\n"
+        "1. opinion_query: 위 논거와 다른 새로운 관점의 분석·의견·칼럼 검색용 (10단어 이내)\n"
+        "2. case_query: 실제 판결·교섭 사례·현장 사건 검색용 (10단어 이내)\n"
+        '반드시 JSON 형식으로만: {"opinion_query": "...", "case_query": "..."}'
     )
     try:
         result = _llm_json(
             [{"role": "user", "content": prompt}],
-            client, model=model, max_tokens=60,
+            client, model=model, max_tokens=80,
         )
-        query = result.get("query", "").strip()
-        if query:
-            logger.info(f"[동적쿼리] {stance} argument → {query}")
-            return f"{policy_title} {query}"
+        opinion = result.get("opinion_query", "").strip()
+        case    = result.get("case_query", "").strip()
+        opinion_query = f"{policy_title} {opinion}" if opinion else default_opinion
+        case_query    = f"{policy_title} {case}"    if case    else default_case
+        logger.info(f"[동적쿼리] {stance} opinion={opinion_query[:60]} | case={case_query[:60]}")
+        return opinion_query, case_query
     except Exception as e:
         logger.warning(f"_generate_argument_query 오류: {e}")
 
-    return f"{policy_title} {stance_hint}"
+    return default_opinion, default_case
+
+
+def _dedup_sources(sources: List[Dict]) -> List[Dict]:
+    """URL 기준 중복 제거. URL 없으면 content 앞 100자로 대체."""
+    seen: set = set()
+    result = []
+    for r in sources:
+        meta = r.get("metadata", {})
+        key = meta.get("source_url", meta.get("url", "")) or r.get("content", "")[:100]
+        if key not in seen:
+            seen.add(key)
+            result.append(r)
+    return result
 
 
 def _build_history(messages: list) -> str:
@@ -268,15 +287,21 @@ class ProAgent:
         """
         used_arguments = used_arguments or []
         if msg_type == "argument":
-            query = _generate_argument_query(
+            opinion_query, case_query = _generate_argument_query(
                 policy.get("title", ""), "pro", used_arguments,
                 self.openai_client, self.llm_model,
             )
+            opinion_sources = _search_evidence(opinion_query, self.vector_client,
+                                               self.openai_client, self.model_key, top_k=3)
+            case_sources    = _search_evidence(case_query, self.vector_client,
+                                               self.openai_client, self.model_key, top_k=2)
+            sources = _dedup_sources(opinion_sources + case_sources)[:5]
+            logger.info(f"[ProAgent RAG] opinion={opinion_query[:60]} | case={case_query[:60]}")
         else:
             query = _build_rag_query(policy.get("title", ""), "pro", msg_type, history)
-        sources = _search_evidence(query, self.vector_client,
-                                   self.openai_client, self.model_key)
-        logger.info(f"[ProAgent RAG] query={query[:80]}")
+            sources = _search_evidence(query, self.vector_client,
+                                       self.openai_client, self.model_key)
+            logger.info(f"[ProAgent RAG] query={query[:80]}")
         evidence_text  = _format_sources(sources)
         prompt_kwargs  = {
             "policy_title":      policy.get("title", ""),
@@ -320,15 +345,21 @@ class ConAgent:
         """
         used_arguments = used_arguments or []
         if msg_type == "argument":
-            query = _generate_argument_query(
+            opinion_query, case_query = _generate_argument_query(
                 policy.get("title", ""), "con", used_arguments,
                 self.openai_client, self.llm_model,
             )
+            opinion_sources = _search_evidence(opinion_query, self.vector_client,
+                                               self.openai_client, self.model_key, top_k=3)
+            case_sources    = _search_evidence(case_query, self.vector_client,
+                                               self.openai_client, self.model_key, top_k=2)
+            sources = _dedup_sources(opinion_sources + case_sources)[:5]
+            logger.info(f"[ConAgent RAG] opinion={opinion_query[:60]} | case={case_query[:60]}")
         else:
             query = _build_rag_query(policy.get("title", ""), "con", msg_type, history)
-        sources = _search_evidence(query, self.vector_client,
-                                   self.openai_client, self.model_key)
-        logger.info(f"[ConAgent RAG] query={query[:80]}")
+            sources = _search_evidence(query, self.vector_client,
+                                       self.openai_client, self.model_key)
+            logger.info(f"[ConAgent RAG] query={query[:80]}")
         evidence_text  = _format_sources(sources)
         prompt_kwargs  = {
             "policy_title":      policy.get("title", ""),
