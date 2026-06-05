@@ -8,7 +8,7 @@ from langgraph.graph import StateGraph, END, START
 
 from config import LLM_MODEL, LLM_MODEL_FAST
 from utils import llm
-from db.retriever import upsert_card
+from db.qdrant_upload import upsert_card
 
 from .state import PolicyCardState
 from .prompts import (
