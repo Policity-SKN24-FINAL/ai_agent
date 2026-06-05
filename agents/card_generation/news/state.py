@@ -1,4 +1,5 @@
-from typing import Dict, List, Optional, TypedDict
+from typing import Annotated, Dict, List, Optional, TypedDict
+import operator
 
 
 class NewsCardState(TypedDict, total=False):
@@ -11,20 +12,11 @@ class NewsCardState(TypedDict, total=False):
     # ── SUMMARY 탭 ────────────────────────────────────────────────────────────
     summary: Dict
 
-    # ── CORE 탭 ───────────────────────────────────────────────────────────────
-    core_content:          str
-    discussion_question:   str
-    core_retry:            int
-    core_bias_passed:      bool
-
-    # ── OPINION 탭 ────────────────────────────────────────────────────────────
-    perspectives:             List[Dict]
-    sources:                  List[Dict]
-    perspectives_retry:       int
-    perspectives_bias_passed: bool
+    # ── 병렬 생성 결과 수집 ────────────────────────────────────────────────────
+    parallel_results: Annotated[List[Dict], operator.add]
 
     # ── 편향 로그 ─────────────────────────────────────────────────────────────
-    bias_log: Dict
+    bias_log: Annotated[Dict, lambda a, b: {**a, **b}]
 
     # ── 제어 ──────────────────────────────────────────────────────────────────
     bias_skip_card: bool
