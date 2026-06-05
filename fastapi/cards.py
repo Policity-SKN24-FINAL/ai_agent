@@ -18,11 +18,11 @@ from qdrant_client import QdrantClient
 
 from agents.card_generation.news.graph import NewsCardGenerator
 from agents.card_generation.policy.graph import PolicyCardGenerator
-from .deps import get_openai_client, get_qdrant
+from db.qdrant_client import get_client
+from config import OPENAI_API_KEY
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/cards", tags=["cards"])
-
 
 # ── 요청 스키마 ───────────────────────────────────────────────────────────────
 
@@ -76,8 +76,8 @@ class CardResponse(BaseModel):
 @router.post("/generate/news", response_model=CardResponse)
 async def generate_news_card(
     req:           NewsCardRequest,
-    openai_client: OpenAI       = Depends(get_openai_client),
-    qdrant_client: QdrantClient = Depends(get_qdrant),
+    openai_client: OpenAI       = Depends(lambda: OpenAI(api_key=OPENAI_API_KEY)),
+    qdrant_client: QdrantClient = Depends(get_client),
 ):
     gen    = NewsCardGenerator(qdrant_client=qdrant_client, openai_client=openai_client)
     result = gen.run(
@@ -99,8 +99,8 @@ async def generate_news_card(
 @router.post("/generate/policy", response_model=CardResponse)
 async def generate_policy_card(
     req:           PolicyCardRequest,
-    openai_client: OpenAI       = Depends(get_openai_client),
-    qdrant_client: QdrantClient = Depends(get_qdrant),
+    openai_client: OpenAI       = Depends(lambda: OpenAI(api_key=OPENAI_API_KEY)),
+    qdrant_client: QdrantClient = Depends(get_client),
 ):
     gen    = PolicyCardGenerator(qdrant_client=qdrant_client, openai_client=openai_client)
     result = gen.run(
@@ -124,8 +124,8 @@ async def generate_policy_card(
 @router.post("/generate/bill", response_model=CardResponse)
 async def generate_bill_card(
     req:           BillCardRequest,
-    openai_client: OpenAI       = Depends(get_openai_client),
-    qdrant_client: QdrantClient = Depends(get_qdrant),
+    openai_client: OpenAI       = Depends(lambda: OpenAI(api_key=OPENAI_API_KEY)),
+    qdrant_client: QdrantClient = Depends(get_client),
 ):
     gen    = PolicyCardGenerator(qdrant_client=qdrant_client, openai_client=openai_client)
     result = gen.run(

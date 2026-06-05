@@ -4,9 +4,10 @@ from typing import Dict, List, Optional
 from openai import OpenAI
 from qdrant_client import QdrantClient
 from langgraph.graph import StateGraph, END, START
+from langgraph.types import Send
 
 from .state import NewsCardState
-from .nodes import NodeManager, MAX_RETRY
+from .nodes import NodeManager
 
 logger = logging.getLogger(__name__)
 
@@ -26,23 +27,16 @@ class NewsCardGenerator:
         save: bool = False,
     ) -> Optional[Dict]:
         initial: NewsCardState = {
-            "articles":               articles,
-            "extracted_facts":        [],
-            "summary":                {},
-            "core_content":           "",
-            "discussion_question":    "",
-            "core_retry":             0,
-            "core_bias_passed":       False,
-            "perspectives":           [],
-            "sources":                [],
-            "perspectives_retry":     0,
-            "perspectives_bias_passed": False,
-            "bias_log":               {},
-            "bias_skip_card":         False,
-            "save_to_db":             save,
-            "card_data":              None,
-            "card_id":                None,
-            "error":                  None,
+            "articles":        articles,
+            "extracted_facts": [],
+            "summary":         {},
+            "parallel_results": [],
+            "bias_log":        {},
+            "bias_skip_card":  False,
+            "save_to_db":      save,
+            "card_data":       None,
+            "card_id":         None,
+            "error":           None,
         }
         result = self.graph.invoke(initial)
 
@@ -61,37 +55,39 @@ class NewsCardGenerator:
         g  = StateGraph(NewsCardState)
         nm = self.node_manager
 
-        g.add_node("extract_facts",           nm.extract_facts_node)
-        g.add_node("generate_summary",        nm.generate_summary_node)
-        g.add_node("generate_core",           nm.generate_core_node)
-        g.add_node("check_bias_core",         nm.check_bias_core_node)
-        g.add_node("regenerate_core",         nm.regenerate_core_node)
-        g.add_node("generate_perspectives",   nm.generate_perspectives_node)
-        g.add_node("check_bias_perspectives", nm.check_bias_perspectives_node)
-        g.add_node("regenerate_perspectives", nm.regenerate_perspectives_node)
-        g.add_node("assemble",                nm.assemble_node)
-        g.add_node("save",                    nm.save_node)
+        # ── 공통 노드 ────────────────────────────────────────────────────────
+        g.add_node("extract_facts",            nm.extract_facts_node)
+        g.add_node("generate_summary",         nm.generate_summary_node)
 
+        # ── 병렬 브랜치 노드 ─────────────────────────────────────────────────
+        g.add_node("run_core_branch",          nm.run_core_branch)
+        g.add_node("run_perspectives_branch",  nm.run_perspectives_branch)
+
+        # ── 조립 / 저장 ──────────────────────────────────────────────────────
+        g.add_node("assemble", nm.assemble_node)
+        g.add_node("save",     nm.save_node)
+
+        # ── 엣지 ─────────────────────────────────────────────────────────────
         g.add_edge(START, "extract_facts")
+
         g.add_conditional_edges(
             "extract_facts",
             lambda s: END if s.get("error") else "generate_summary",
         )
-        g.add_edge("generate_summary", "generate_core")
-        g.add_edge("generate_core",    "check_bias_core")
+
+        # generate_summary → core / perspectives 병렬 팬아웃 (Send API)
         g.add_conditional_edges(
-            "check_bias_core",
-            self._route_core_bias,
-            {"ok": "generate_perspectives", "retry": "regenerate_core", "skip": END},
+            "generate_summary",
+            lambda s: [
+                Send("run_core_branch",         {**s, "_branch": "core"}),
+                Send("run_perspectives_branch",  {**s, "_branch": "perspectives"}),
+            ],
         )
-        g.add_edge("regenerate_core",       "check_bias_core")
-        g.add_edge("generate_perspectives", "check_bias_perspectives")
-        g.add_conditional_edges(
-            "check_bias_perspectives",
-            self._route_perspectives_bias,
-            {"ok": "assemble", "retry": "regenerate_perspectives", "skip": END},
-        )
-        g.add_edge("regenerate_perspectives", "check_bias_perspectives")
+
+        # 각 브랜치 → assemble (parallel_results reducer로 자동 수집)
+        g.add_edge("run_core_branch",         "assemble")
+        g.add_edge("run_perspectives_branch",  "assemble")
+
         g.add_conditional_edges(
             "assemble",
             lambda s: "save" if s.get("save_to_db") and not s.get("error") else END,
@@ -99,19 +95,3 @@ class NewsCardGenerator:
         g.add_edge("save", END)
 
         return g.compile()
-
-    def _route_core_bias(self, state: NewsCardState) -> str:
-        if state.get("core_bias_passed"):
-            return "ok"
-        if state.get("core_retry", 0) < MAX_RETRY:
-            return "retry"
-        logger.warning("CORE 편향 재생성 후에도 통과 실패 → 카드 스킵")
-        return "skip"
-
-    def _route_perspectives_bias(self, state: NewsCardState) -> str:
-        if state.get("perspectives_bias_passed"):
-            return "ok"
-        if state.get("perspectives_retry", 0) < MAX_RETRY:
-            return "retry"
-        logger.warning("PERSPECTIVES 편향 재생성 후에도 통과 실패 → 카드 스킵")
-        return "skip"
