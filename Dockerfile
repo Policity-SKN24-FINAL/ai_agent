@@ -5,7 +5,7 @@
 # ────────────────────────────────────────────────────────────────────────────
 
 # Python 3.12 slim (torch CPU 빌드 호환)
-FROM python:3.12-slim
+FROM python:3.10-slim
 
 # ── 시스템 패키지 ────────────────────────────────────────────────────────────
 RUN apt-get update && apt-get install -y --no-install-recommends \
