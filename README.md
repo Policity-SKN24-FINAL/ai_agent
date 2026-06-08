@@ -7,14 +7,97 @@
 
 ## 목차
 
-1. [디렉토리 구조](#디렉토리-구조)
-2. [환경 설정](#환경-설정)
-3. [설치](#설치)
-4. [파이프라인 개요](#파이프라인-개요)
-5. [모듈 설명](#모듈-설명)
-6. [노트북 실행 순서](#노트북-실행-순서)
+1. [서버 실행](#서버-실행)
+2. [디렉토리 구조](#디렉토리-구조)
+3. [환경 설정](#환경-설정)
+4. [설치](#설치)
+5. [파이프라인 개요](#파이프라인-개요)
+6. [모듈 설명](#모듈-설명)
+7. [노트북 실행 순서](#노트북-실행-순서)
 7. [실험 매트릭스](#실험-매트릭스)
 8. [주요 설정값](#주요-설정값)
+
+---
+
+## 서버 실행
+
+### 사전 준비
+
+`.env` 파일을 프로젝트 루트(`ai_agent/`)에 생성합니다.
+
+```bash
+# ── OpenAI ───────────────────────────────────────────────────────────────────
+OPENAI_API_KEY=sk-...
+
+# ── Qdrant ───────────────────────────────────────────────────────────────────
+# 로컬 실행 시
+QDRANT_URL=http://localhost:6333
+# Docker Compose 실행 시 (서비스명 사용)
+# QDRANT_URL=http://qdrant:6333
+
+# ── LangGraph Checkpoint ──────────────────────────────────────────────────────
+# 로컬 실행 시
+CHECKPOINT_PATH=./checkpoints/debate.db
+# Docker Compose 실행 시
+# CHECKPOINT_PATH=/app/checkpoints/debate.db
+
+# ── 임베딩 모델 ───────────────────────────────────────────────────────────────
+EMBED_MODEL_KEY=ko-sroberta
+```
+
+---
+
+### 방법 1 — 로컬 직접 실행 (개발·테스트)
+
+> Qdrant를 별도로 띄운 뒤 ai_agent FastAPI 서버를 실행합니다.
+
+```bash
+# 1. Qdrant 실행 (Docker 필요)
+docker run -d -p 6333:6333 -p 6334:6334 qdrant/qdrant:v1.9.0
+
+# 2. 의존성 설치
+cd ai_agent
+pip install -r requirements.txt
+
+# 3. FastAPI 서버 실행 (포트 8001)
+uvicorn main:app --host 0.0.0.0 --port 8001 --reload
+```
+
+서버 기동 후 로그에서 아래 메시지가 모두 출력되면 준비 완료입니다.
+
+```
+ko-sroberta 임베딩 모델 로드 완료
+Qdrant 연결: http://localhost:6333
+LangGraph 그래프 빌드 완료
+```
+
+---
+
+### 방법 2 — Docker Compose (운영)
+
+```bash
+cd ai_agent
+docker-compose up --build -d
+```
+
+`docker-compose.yml`이 ai_agent + Qdrant 컨테이너를 함께 실행하며, LangGraph checkpoint와 Qdrant 스토리지는 named volume으로 영구 보존됩니다.
+
+| 서비스 | 포트 | 설명 |
+|--------|------|------|
+| `ai_agent` | 8001 | FastAPI 토론 서버 |
+| `qdrant` | 6333 / 6334 | 벡터 DB |
+
+로그 확인:
+
+```bash
+docker-compose logs -f ai_agent
+```
+
+---
+
+### 엔드포인트 확인
+
+서버 실행 후 `http://localhost:8001/docs` 에서 Swagger UI를 확인할 수 있습니다.
 
 ---
 
