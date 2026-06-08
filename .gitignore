@@ -61,3 +61,4 @@ embed_documents.py
 embed_cache/
 *.embed_done
 setup_yellow_envelope.py
+upload_yellow_envelope.py

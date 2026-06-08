@@ -125,6 +125,12 @@ async def stream_session(session_id: int):
     config = _thread_config(session_id)
 
     async def event_generator():
+        # 스트리밍 시작 직전에 generation_start 이벤트 전송
+        # 클라이언트는 이 시점부터 실제 AI 생성 구간을 측정 가능
+        # (초기 로딩 = generation_start 수신 - 토론 시작 클릭)
+        import time as _time
+        yield _make_sse("generation_start", {"timestamp_ms": round(_time.time() * 1000)})
+
         try:
             async for chunk in graph.astream(None, config=config, stream_mode="updates"):
                 for node_name, node_output in chunk.items():
@@ -143,10 +149,11 @@ async def stream_session(session_id: int):
                             yield _make_sse("summary", {"data": summary_data})
                         else:
                             yield _make_sse("message", {
-                                "participant": msg.get("participant", ""),
-                                "msg_type":    msg.get("msg_type", ""),
-                                "content":     msg.get("content", ""),
-                                "sources":     msg.get("sources", []),
+                                "participant":    msg.get("participant", ""),
+                                "msg_type":       msg.get("msg_type", ""),
+                                "content":        msg.get("content", ""),
+                                "sources":        msg.get("sources", []),
+                                "response_time_ms": node_output.get("last_speech_time_ms", 0),
                             })
 
                     # 라운드 변경 이벤트
@@ -175,10 +182,18 @@ async def stream_session(session_id: int):
                 next_node = snapshot.next[0] if snapshot.next else ""
                 wait_type = "user_turn" if next_node == "user_turn" else "user_choice"
                 current_state = snapshot.values or {}
+                stage = current_state.get("current_stage", "")
+                if stage == "pro_round":
+                    extra_used = current_state.get("pro_extra_count", 0)
+                elif stage == "con_round":
+                    extra_used = current_state.get("con_extra_count", 0)
+                else:
+                    extra_used = 0
                 yield _make_sse("waiting", {
-                    "wait_type":     wait_type,
-                    "current_stage": current_state.get("current_stage", ""),
-                    "current_round": current_state.get("current_round", 1),
+                    "wait_type":       wait_type,
+                    "current_stage":   stage,
+                    "current_round":   current_state.get("current_round", 1),
+                    "extra_available": extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
                 })
         except Exception as e:
             logger.warning(f"상태 조회 실패: {e}")
@@ -280,7 +295,7 @@ async def ask_question(session_id: int, req: QuestionRequest):
     결과 메시지는 LangGraph state에 추가.
     """
     from main import _state
-    from agents.debate.tools import ConAgent, ProAgent
+    from agents.debate.tools import ConAgent, ProAgent, UserFilterTools
     from agents.debate.state import DebateMessage
 
     graph  = _get_graph()
@@ -297,6 +312,16 @@ async def ask_question(session_id: int, req: QuestionRequest):
 
     qdrant_client = _state.get("qdrant_client")
     openai_client = _state.get("openai_client")
+
+    # ── 입력 검증 (사용자 질문에도 동일한 필터 적용) ─────────────────────────
+    user_filter  = UserFilterTools(openai_client, qdrant_client)
+    policy_title = policy_card.get("title", "")
+    filter_result = await asyncio.get_event_loop().run_in_executor(
+        None, lambda: user_filter.check(req.user_input, policy_title)
+    )
+    if not filter_result["passed"]:
+        logger.info(f"질문 필터 차단 (session={session_id}): {filter_result.get('violation_type')}")
+        return {"error": filter_result["message"]}
 
     # 질문 대상 에이전트 선택
     if req.question_target == "pro":

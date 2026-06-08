@@ -112,7 +112,8 @@ def make_nodes(
             difficulty     = state["difficulty"],
             used_arguments = state.get("pro_used_arguments", []),
         )
-        logger.info(f"[타이밍] ProAgent 발언생성: {_time.time()-t0:.2f}s")
+        gen_time_ms = round((_time.time() - t0) * 1000)
+        logger.info(f"[타이밍] ProAgent 발언생성: {gen_time_ms}ms")
         logger.info(f"[ProAgent] 추출된 논거: {key_args}")
 
         return {
@@ -120,6 +121,7 @@ def make_nodes(
             "pending_sources":      sources,
             "regenerate_speaker":   "pro",
             "pro_used_arguments":   state.get("pro_used_arguments", []) + key_args,
+            "last_speech_time_ms":  gen_time_ms,
         }
 
     # ────────────────────────────────────────────────────────────────────
@@ -137,7 +139,8 @@ def make_nodes(
             difficulty     = state["difficulty"],
             used_arguments = state.get("con_used_arguments", []),
         )
-        logger.info(f"[타이밍] ConAgent 발언생성: {_time.time()-t0:.2f}s")
+        gen_time_ms = round((_time.time() - t0) * 1000)
+        logger.info(f"[타이밍] ConAgent 발언생성: {gen_time_ms}ms")
         logger.info(f"[ConAgent] 추출된 논거: {key_args}")
 
         return {
@@ -145,6 +148,7 @@ def make_nodes(
             "pending_sources":      sources,
             "regenerate_speaker":   "con",
             "con_used_arguments":   state.get("con_used_arguments", []) + key_args,
+            "last_speech_time_ms":  gen_time_ms,
         }
 
     # ────────────────────────────────────────────────────────────────────
@@ -203,6 +207,8 @@ def make_nodes(
         updates["bias_check_passed"]     = False
         updates["evidence_check_passed"] = False
         updates["regenerate_speaker"]    = None
+        # SSE로 응답시간을 전달하기 위해 state에서 읽어 그대로 포함
+        updates["last_speech_time_ms"]   = state.get("last_speech_time_ms", 0)
 
         logger.info(f"[저장] {speaker}/{msg_type} → 다음: {updates.get('current_stage')}/{updates.get('current_speaker')}")
         return updates

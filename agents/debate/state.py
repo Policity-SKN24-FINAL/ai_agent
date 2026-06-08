@@ -77,6 +77,9 @@ class DebateState(TypedDict):
     user_action: Optional[Literal["question", "extra", "next"]]      # 라운드 종료 후 선택
     question_target: Optional[Literal["pro", "con"]]                  # 질문 대상 에이전트
 
+    # ── 성능 측정 ─────────────────────────────────────────────────────────────
+    last_speech_time_ms: int   # 마지막 AI 발언 생성 시간 (ms, LLM 호출 구간만)
+
 
 # ── 초기 상태 헬퍼 ──────────────────────────────────────────────────────────
 def make_initial_state(
@@ -116,4 +119,5 @@ def make_initial_state(
         user_input_warning=None,
         user_action=None,
         question_target=None,
+        last_speech_time_ms=0,
     )
