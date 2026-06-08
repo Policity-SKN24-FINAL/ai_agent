@@ -79,6 +79,7 @@ def build_debate_graph(
     strategy: str = "sentence",
     llm_model: str = "gpt-4o-mini",
     checkpoint_path: str = "./output/debate_checkpoint.db",
+    checkpointer=None,  # 외부 checkpointer 주입 (AsyncSqliteSaver 등)
 ):
     """
     토론 멀티에이전트 그래프를 빌드해서 반환.
@@ -200,9 +201,10 @@ def build_debate_graph(
     graph.add_edge("summary", END)
 
     # ── Checkpoint 설정 ──────────────────────────────────────────────────
-    Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(checkpoint_path, check_same_thread=False)
-    checkpointer = SqliteSaver(conn)
+    if checkpointer is None:
+        Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(checkpoint_path, check_same_thread=False)
+        checkpointer = SqliteSaver(conn)
 
     # ── 컴파일 ──────────────────────────────────────────────────────────
     compiled = graph.compile(
