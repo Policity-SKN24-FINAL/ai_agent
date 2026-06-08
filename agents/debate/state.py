@@ -44,7 +44,8 @@ class DebateState(TypedDict):
         "done",          # 토론 종료
     ]
     current_round: int                                            # 현재 라운드 내 턴 (1~3)
-    current_turn_step: Literal["argument", "rebuttal", "response"]  # 턴 내 단계
+    current_turn_step: Literal["argument", "rebuttal", "response",
+                               "extra_rebuttal", "extra_response"]  # 턴 내 단계
     current_speaker: Literal["pro", "con", "user"]               # 현재 발언 주체
     position_pro_done: bool                                       # 찬성 입장 제시 완료
     position_con_done: bool                                       # 반대 입장 제시 완료

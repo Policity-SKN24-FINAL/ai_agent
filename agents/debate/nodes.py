@@ -41,7 +41,13 @@ def _get_msg_type(state: DebateState) -> str:
     step  = state["current_turn_step"]
     if stage == "position":
         return "position"
-    return {"argument": "argument", "rebuttal": "rebuttal", "response": "response"}.get(step, "argument")
+    return {
+        "argument":       "argument",
+        "rebuttal":       "rebuttal",
+        "response":       "response",
+        "extra_rebuttal": "extra_rebuttal",
+        "extra_response": "extra_response",
+    }.get(step, "argument")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -242,6 +248,15 @@ def make_nodes(
                 # 매 턴 종료 후 user_choice로 (턴 번호는 current_round에 유지)
                 updates["current_stage"] = "user_choice"
 
+            elif step == "extra_rebuttal":
+                next_spk = "user" if mode == "ai_vs_user" and user_stance == lead else lead
+                updates["current_turn_step"] = "extra_response"
+                updates["current_speaker"]   = next_spk
+
+            elif step == "extra_response":
+                # 추가 토론 완료 후 user_choice로
+                updates["current_stage"] = "user_choice"
+
         return updates
 
     # ────────────────────────────────────────────────────────────────────
@@ -336,7 +351,7 @@ def make_nodes(
             )
             return {
                 "current_stage":     last_stage,
-                "current_turn_step": "rebuttal",
+                "current_turn_step": "extra_rebuttal",
                 "current_speaker":   next_spk,
                 extra_key:           cur_extra + 1,
                 "user_action":       None,
@@ -353,7 +368,8 @@ def make_nodes(
 
     def _infer_last_round_stage(state: DebateState) -> str:
         for msg in reversed(state.get("messages", [])):
-            if msg["msg_type"] in ("argument", "rebuttal", "response"):
+            if msg["msg_type"] in ("argument", "rebuttal", "response",
+                                   "extra_rebuttal", "extra_response"):
                 if msg["participant"] == "pro":
                     return "pro_round"
                 if msg["participant"] == "con":
