@@ -4,19 +4,19 @@ import operator
 
 class PolicyCardState(TypedDict, total=False):
     # ── 입력 ──────────────────────────────────────────────────────────────────
-    source:           Dict
-    related_articles: List[Dict]
-    card_type:        str
+    source:           Dict          # gov24 정책 데이터
+    related_articles: List[Dict]    # 관련 뉴스 (stance 포함)
+    related_laws:     List[Dict]    # 관련 법령 조문
+    card_type:        str           # "POLICY" | "BILL"
 
     # ── 사실 추출 ─────────────────────────────────────────────────────────────
-    policy_facts:     Dict
-    article_facts:    List[Dict]
+    policy_facts:     Dict          # 정책 핵심 사실
+    article_facts:    List[Dict]    # 기사별 핵심 사실
 
     # ── SUMMARY 탭 ────────────────────────────────────────────────────────────
     summary:          Dict
 
-    # ── 병렬 생성 결과 수집 (Send API — reducer로 합산) ──────────────────────
-    # 각 브랜치(core / pro / con)가 완료되면 여기에 누적
+    # ── 병렬 생성 결과 수집 ────────────────────────────────────────────────────
     parallel_results: Annotated[List[Dict], operator.add]
 
     # ── 편향 로그 ─────────────────────────────────────────────────────────────

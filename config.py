@@ -72,7 +72,7 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 # ── 카드 생성 제한 (REQ-CARD-004, 005) ─────────────────────────────────────
 MAX_NEWS_CARDS_PER_DAY    = 10
 MAX_POLICY_CARDS_PER_DAY  = 5
-MAX_ARTICLES_PER_CARD     = 10
+MAX_ARTICLES_PER_CARD     = 25
 MIN_ARTICLES_PER_CARD     = 2
 MAX_CARD_CONTENT_CHARS    = 5000
 

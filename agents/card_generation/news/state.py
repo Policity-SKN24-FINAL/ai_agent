@@ -12,6 +12,9 @@ class NewsCardState(TypedDict, total=False):
     # ── SUMMARY 탭 ────────────────────────────────────────────────────────────
     summary: Dict
 
+    # ── 토론 주제 (뉴스 카드 전용) ────────────────────────────────────────────
+    debate_topic: str
+
     # ── 병렬 생성 결과 수집 ────────────────────────────────────────────────────
     parallel_results: Annotated[List[Dict], operator.add]
 

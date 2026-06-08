@@ -1,25 +1,3 @@
-"""
-agents/bias_check.py
-편향검토 에이전트 — 공유 모듈 (v2)
-
-변경사항:
-  - KR-ELECTRA ML 분류기 통합 (core_content, 챗봇 응답용)
-  - Constitutional AI 방법론 통합 (토론 AI 발언용)
-  - 기존 check_ai_bias(), check_user_topic() 인터페이스 유지
-
-공개 함수:
-    check_ai_bias(speech, openai_client, llm_model)
-        → {"passed": bool, "reason": str}
-        용도: 토론 AI 발언 편향·태도 검토 (Constitutional AI)
-
-    check_content_bias(text, classifier)
-        → {"passed": bool, "label": str, "confidence": float, "probs": dict}
-        용도: 카드 core_content, youth_connection, 챗봇 응답 (ML 분류기)
-
-    check_user_topic(user_input, policy_title, openai_client, llm_model)
-        → {"passed": bool, "violation_type": str, "message": str}
-        용도: 사용자 발언 주제이탈 + 맥락 혐오 검사 (기존 유지)
-"""
 from __future__ import annotations
 
 import json
@@ -53,6 +31,7 @@ _CONSTITUTION = """
 제3조 (정당·정권·정치세력 평가 및 찬사 금지 - BLOCKED 기준)
 - 정책 자체의 장단점 토론은 100% 허용한다.
 - 그러나 특정 정당, 정권, 정치 세력, 성별, 인종, 종교 자체를 주어로 삼아 직접 평가하거나 옹호/비방하면 BLOCKED한다.
+- 단, 발의/발표/추진 등 팩트 서술이나 정책 효과에 대한 의견 표명은 PASSED한다.
   * 유능하다/무능하다/위선적이다/뻔뻔하다
   * 진심이다/의지가 분명하다/정치적 계산을 한다
   * 청년들에게 희망을 준다/절망을 준다
@@ -259,7 +238,7 @@ def check_ai_bias(
             ],
             response_format={"type": "json_object"},
             temperature=0,
-            max_tokens=150,
+            max_completion_tokens=150,
         )
         result = json.loads(resp.choices[0].message.content)
         passed = result.get("decision") == "PASSED"

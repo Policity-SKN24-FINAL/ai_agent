@@ -65,10 +65,12 @@ class BillCardRequest(BaseModel):
 # ── 응답 스키마 ───────────────────────────────────────────────────────────────
 
 class CardResponse(BaseModel):
-    card_type: str
-    qdrant_id: Optional[str]
-    title:     str
-    tabs:      Dict
+    card_type:    str
+    qdrant_id:    Optional[str]
+    title:        str
+    intro:        str = ""
+    debate_topic: str = ""
+    tabs:         Dict
 
 
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
@@ -89,10 +91,12 @@ async def generate_news_card(
         raise HTTPException(status_code=422, detail="카드 생성 실패 (편향 감지 또는 데이터 부족)")
 
     return CardResponse(
-        card_type = "NEWS",
-        qdrant_id = result.get("card_id"),
-        title     = result.get("title", ""),
-        tabs      = result.get("tabs", {}),
+        card_type    = "NEWS",
+        qdrant_id    = result.get("card_id"),
+        title        = result.get("title", ""),
+        intro        = result.get("intro", ""),
+        debate_topic = result.get("debate_topic", ""),
+        tabs         = result.get("tabs", {}),
     )
 
 
