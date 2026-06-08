@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from config import CHAT_MAX_INPUT_CHARS
-from agents.chatbot.claude_chatbot import (
+from agents.chatbot import (
     chat,
     chat_stream,
     get_card_recommendations,
