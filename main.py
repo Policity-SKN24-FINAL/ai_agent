@@ -94,7 +94,7 @@ app = FastAPI(title="Policity AI Agent", version="1.0.0", lifespan=lifespan)
 
 
 # 라우터 등록 (lifespan 이후에 import해서 _state 참조 가능)
-from fastapi_routes import debate_router  # noqa: E402
+from api.fastapi_routes import debate_router  # noqa: E402
 
 app.include_router(debate_router, prefix="/debate")
 
