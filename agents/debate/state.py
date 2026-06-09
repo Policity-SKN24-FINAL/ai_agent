@@ -44,7 +44,8 @@ class DebateState(TypedDict):
         "done",          # 토론 종료
     ]
     current_round: int                                            # 현재 라운드 내 턴 (1~3)
-    current_turn_step: Literal["argument", "rebuttal", "response"]  # 턴 내 단계
+    current_turn_step: Literal["argument", "rebuttal", "response",
+                               "extra_rebuttal", "extra_response"]  # 턴 내 단계
     current_speaker: Literal["pro", "con", "user"]               # 현재 발언 주체
     position_pro_done: bool                                       # 찬성 입장 제시 완료
     position_con_done: bool                                       # 반대 입장 제시 완료
@@ -75,6 +76,9 @@ class DebateState(TypedDict):
     user_input_warning: Optional[str]                                 # 경고/안내 문구
     user_action: Optional[Literal["question", "extra", "next"]]      # 라운드 종료 후 선택
     question_target: Optional[Literal["pro", "con"]]                  # 질문 대상 에이전트
+
+    # ── 성능 측정 ─────────────────────────────────────────────────────────────
+    last_speech_time_ms: int   # 마지막 AI 발언 생성 시간 (ms, LLM 호출 구간만)
 
 
 # ── 초기 상태 헬퍼 ──────────────────────────────────────────────────────────
@@ -115,4 +119,5 @@ def make_initial_state(
         user_input_warning=None,
         user_action=None,
         question_target=None,
+        last_speech_time_ms=0,
     )

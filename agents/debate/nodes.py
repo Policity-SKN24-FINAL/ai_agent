@@ -41,7 +41,13 @@ def _get_msg_type(state: DebateState) -> str:
     step  = state["current_turn_step"]
     if stage == "position":
         return "position"
-    return {"argument": "argument", "rebuttal": "rebuttal", "response": "response"}.get(step, "argument")
+    return {
+        "argument":       "argument",
+        "rebuttal":       "rebuttal",
+        "response":       "response",
+        "extra_rebuttal": "extra_rebuttal",
+        "extra_response": "extra_response",
+    }.get(step, "argument")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -106,7 +112,8 @@ def make_nodes(
             difficulty     = state["difficulty"],
             used_arguments = state.get("pro_used_arguments", []),
         )
-        logger.info(f"[타이밍] ProAgent 발언생성: {_time.time()-t0:.2f}s")
+        gen_time_ms = round((_time.time() - t0) * 1000)
+        logger.info(f"[타이밍] ProAgent 발언생성: {gen_time_ms}ms")
         logger.info(f"[ProAgent] 추출된 논거: {key_args}")
 
         return {
@@ -114,6 +121,7 @@ def make_nodes(
             "pending_sources":      sources,
             "regenerate_speaker":   "pro",
             "pro_used_arguments":   state.get("pro_used_arguments", []) + key_args,
+            "last_speech_time_ms":  gen_time_ms,
         }
 
     # ────────────────────────────────────────────────────────────────────
@@ -131,7 +139,8 @@ def make_nodes(
             difficulty     = state["difficulty"],
             used_arguments = state.get("con_used_arguments", []),
         )
-        logger.info(f"[타이밍] ConAgent 발언생성: {_time.time()-t0:.2f}s")
+        gen_time_ms = round((_time.time() - t0) * 1000)
+        logger.info(f"[타이밍] ConAgent 발언생성: {gen_time_ms}ms")
         logger.info(f"[ConAgent] 추출된 논거: {key_args}")
 
         return {
@@ -139,6 +148,7 @@ def make_nodes(
             "pending_sources":      sources,
             "regenerate_speaker":   "con",
             "con_used_arguments":   state.get("con_used_arguments", []) + key_args,
+            "last_speech_time_ms":  gen_time_ms,
         }
 
     # ────────────────────────────────────────────────────────────────────
@@ -197,6 +207,8 @@ def make_nodes(
         updates["bias_check_passed"]     = False
         updates["evidence_check_passed"] = False
         updates["regenerate_speaker"]    = None
+        # SSE로 응답시간을 전달하기 위해 state에서 읽어 그대로 포함
+        updates["last_speech_time_ms"]   = state.get("last_speech_time_ms", 0)
 
         logger.info(f"[저장] {speaker}/{msg_type} → 다음: {updates.get('current_stage')}/{updates.get('current_speaker')}")
         return updates
@@ -240,6 +252,15 @@ def make_nodes(
 
             elif step == "response":
                 # 매 턴 종료 후 user_choice로 (턴 번호는 current_round에 유지)
+                updates["current_stage"] = "user_choice"
+
+            elif step == "extra_rebuttal":
+                next_spk = "user" if mode == "ai_vs_user" and user_stance == lead else lead
+                updates["current_turn_step"] = "extra_response"
+                updates["current_speaker"]   = next_spk
+
+            elif step == "extra_response":
+                # 추가 토론 완료 후 user_choice로
                 updates["current_stage"] = "user_choice"
 
         return updates
@@ -336,7 +357,7 @@ def make_nodes(
             )
             return {
                 "current_stage":     last_stage,
-                "current_turn_step": "rebuttal",
+                "current_turn_step": "extra_rebuttal",
                 "current_speaker":   next_spk,
                 extra_key:           cur_extra + 1,
                 "user_action":       None,
@@ -353,7 +374,8 @@ def make_nodes(
 
     def _infer_last_round_stage(state: DebateState) -> str:
         for msg in reversed(state.get("messages", [])):
-            if msg["msg_type"] in ("argument", "rebuttal", "response"):
+            if msg["msg_type"] in ("argument", "rebuttal", "response",
+                                   "extra_rebuttal", "extra_response"):
                 if msg["participant"] == "pro":
                     return "pro_round"
                 if msg["participant"] == "con":

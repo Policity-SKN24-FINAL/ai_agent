@@ -54,16 +54,27 @@ def _search(
         )
 
     try:
-        try:
-            resp = client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=query_vec,
-                query_filter=filters,
-                limit=top_k,
-                with_payload=True,
-            )
-            results = resp.points
-        except Exception:
+        # qdrant-client >= 1.7 + server >= 1.10: query_points 사용
+        if hasattr(client, "query_points"):
+            try:
+                resp = client.query_points(
+                    collection_name=COLLECTION_NAME,
+                    query=query_vec,
+                    query_filter=filters,
+                    limit=top_k,
+                    with_payload=True,
+                )
+                results = resp.points
+            except Exception:
+                # server가 /query를 지원하지 않으면 search로 fallback
+                results = client.search(
+                    collection_name=COLLECTION_NAME,
+                    query_vector=query_vec,
+                    query_filter=filters,
+                    limit=top_k,
+                    with_payload=True,
+                )
+        else:
             results = client.search(
                 collection_name=COLLECTION_NAME,
                 query_vector=query_vec,
