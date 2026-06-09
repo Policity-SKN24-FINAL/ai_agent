@@ -7,6 +7,7 @@
 
 
 import os
+from pathlib import Path
 import logging  # 1. Import the standard logging module
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
@@ -30,7 +31,7 @@ OPENAI_MODEL     = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
 EMBED_MODEL      = os.getenv('EMBED_MODEL', 'jhgan/ko-sroberta-multitask')
 
 # ── Qdrant (local disk only — no server, no cloud) ─────────────────────────
-QDRANT_PATH      = os.getenv('QDRANT_PATH', '../../qdrant_storage')
+QDRANT_PATH      = os.getenv('QDRANT_PATH', str(Path(__file__).resolve().parents[2] / 'qdrant_storage'))
 
 # ── Agent settings ─────────────────────────────────────────────────────────
 MAX_BIAS_RETRIES = 2          # max regeneration attempts on bias detection

@@ -1,5 +1,5 @@
 """
-ai_agent/fastapi_routes.py
+api/debate.py
 토론 API 라우터
 
 엔드포인트:

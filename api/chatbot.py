@@ -1,5 +1,5 @@
 """
-api/chatbot_routes.py
+api/chatbot.py
 POLICITY 챗봇 FastAPI 라우터
 """
 from __future__ import annotations

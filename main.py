@@ -14,9 +14,18 @@ lifespan:
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+import aiosqlite
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from openai import OpenAI
+from qdrant_client import QdrantClient
+
+from agents.debate import build_debate_graph
+from db.retriever import _get_embedder
 
 load_dotenv()
 
@@ -27,24 +36,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ── 전역 상태 (lifespan → 라우터 공유) ─────────────────────────────────────
+# 전역 상태 (lifespan에서 초기화 → 라우터가 참조)
 _state: dict = {}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """서버 시작 시 한 번만 초기화"""
     import asyncio
-
-    from openai import OpenAI
-    from qdrant_client import QdrantClient
-
-    import aiosqlite
-    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-    from pathlib import Path
-
-    from agents.debate import build_debate_graph
-    from db.retriever import _get_embedder  # 모델 미리 로드
 
     # 1. ko-sroberta 임베딩 모델 로드 (~400MB, 첫 요청 지연 방지)
     logger.info("ko-sroberta 임베딩 모델 로드 중...")
@@ -52,7 +50,7 @@ async def lifespan(app: FastAPI):
     await loop.run_in_executor(None, _get_embedder)
     logger.info("임베딩 모델 로드 완료")
 
-    # 2. Qdrant 클라이언트 (docker-compose 내부 서비스명 사용)
+    # 2. Qdrant 클라이언트
     qdrant_url = os.getenv("QDRANT_URL", "http://qdrant:6333")
     try:
         qdrant_client = QdrantClient(url=qdrant_url)
@@ -64,23 +62,23 @@ async def lifespan(app: FastAPI):
     # 3. OpenAI 클라이언트
     openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-    # 4. LangGraph debate 그래프 빌드 (AsyncSqliteSaver)
+    # 4. LangGraph debate 그래프 (AsyncSqliteSaver)
+    # WAL 모드 비활성화: 강제 종료 후 DB 잠금 없이 재시작 가능
     checkpoint_path = os.getenv("CHECKPOINT_PATH", "./checkpoints/debate.db")
     Path(checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
     aio_conn = await aiosqlite.connect(checkpoint_path)
-    # WAL 모드 비활성화: Ctrl+C 강제 종료 후에도 DB 잠금 없이 재시작 가능
     await aio_conn.execute("PRAGMA journal_mode=DELETE")
     await aio_conn.commit()
     async_saver = AsyncSqliteSaver(aio_conn)
 
     graph, _ = build_debate_graph(
-        vector_client = qdrant_client,
-        openai_client = openai_client,
-        checkpointer  = async_saver,
+        vector_client=qdrant_client,
+        openai_client=openai_client,
+        checkpointer=async_saver,
     )
     logger.info(f"LangGraph 그래프 빌드 완료 (checkpoint: {checkpoint_path})")
 
-    _state["graph"]         = graph
+    _state["graph"] = graph
     _state["qdrant_client"] = qdrant_client
     _state["openai_client"] = openai_client
 
@@ -90,49 +88,30 @@ async def lifespan(app: FastAPI):
     logger.info("서버 종료")
 
 
-app = FastAPI(title="Policity AI Agent", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Policity AI Agent",
+    description="대한민국 청년을 위한 정책·뉴스 해설 AI 서비스",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-# 라우터 등록 (lifespan 이후에 import해서 _state 참조 가능)
-from api.fastapi_routes import debate_router  # noqa: E402
+@app.get("/health", tags=["health"])
+async def health():
+    return {"status": "ok"}
+
+
+# 라우터 등록 — 순환 임포트 방지를 위해 app 정의 이후에 임포트
+from api import debate_router, chatbot_router, cards_router  # noqa: E402
 
 app.include_router(debate_router, prefix="/debate")
-
-
-######### dev branch 버전 (above is debate) ###################################################################################################
-"""
-main.py
-POLICITY AI Agent FastAPI 서버 진입점
-"""
-# import logging
-
-# from fastapi import FastAPI
-# from fastapi.middleware.cors import CORSMiddleware
-
-# from api.chatbot_routes import router as chatbot_router
-
-# logging.basicConfig(
-#     level=logging.INFO,
-#     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-# )
-
-# app = FastAPI(
-#     title="POLICITY AI Agent",
-#     description="대한민국 청년을 위한 정책·뉴스 해설 AI 서비스",
-#     version="1.0.0",
-# )
-
-# app.add_middleware(
-#     CORSMiddleware,
-#     allow_origins=["*"],
-#     allow_credentials=True,
-#     allow_methods=["*"],
-#     allow_headers=["*"],
-# )
-
-# app.include_router(chatbot_router)
-
-
-# @app.get("/health")
-# async def health():
-#     return {"status": "ok"}
+app.include_router(chatbot_router)
+app.include_router(cards_router)
