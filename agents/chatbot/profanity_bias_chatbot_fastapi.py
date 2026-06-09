@@ -30,7 +30,7 @@ OPENAI_MODEL     = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')
 EMBED_MODEL      = os.getenv('EMBED_MODEL', 'jhgan/ko-sroberta-multitask')
 
 # ── Qdrant (local disk only — no server, no cloud) ─────────────────────────
-QDRANT_PATH      = os.getenv('QDRANT_PATH', '../../db/qdrant_storage')
+QDRANT_PATH      = os.getenv('QDRANT_PATH', '../../qdrant_storage')
 
 # ── Agent settings ─────────────────────────────────────────────────────────
 MAX_BIAS_RETRIES = 2          # max regeneration attempts on bias detection
@@ -202,9 +202,8 @@ import unicodedata
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-# Initialize the client. It automatically picks up os.environ.get("OPENAI_API_KEY")
-# Make sure your API key is set before executing!
-openai_client = OpenAI()
+# Sync client used only by _llm_profanity_check (must stay sync — called from sync context)
+_sync_openai_client = OpenAI()
 
 # 1. Define the exact response structure we want the model to return
 class LLMModerationResponse(BaseModel):
@@ -233,7 +232,7 @@ def _llm_profanity_check(text: str) -> Dict[str, Any]:
         )
 
         # Using beta structured outputs to guarantee schema alignment
-        completion = openai_client.beta.chat.completions.parse(
+        completion = _sync_openai_client.beta.chat.completions.parse(
             model="gpt-4o-mini",
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -407,22 +406,21 @@ def _load_static_korean_wordlist() -> None:
         "https://raw.githubusercontent.com/hlog2e/bad_word_list"
         "/master/word_list.json"
     )
+    # Always include these regardless of whether the remote fetch succeeds
+    _KO_STATIC_WORDS.update(["씨발", "개새끼", "좆같은", "병신", "존나", "개씨발", "씨발놈", "씨발년"])
     try:
         # A simple User-Agent header keeps GitHub's raw API happy and prevents blocking
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            
+
             # The repository structure is a direct JSON Array (list) of strings
             words = data if isinstance(data, list) else data.get("badWordList", [])
             _KO_STATIC_WORDS.update(w.strip() for w in words if w.strip())
-            
+
         print(f"✅ Static Korean word list loaded: {len(_KO_STATIC_WORDS)} entries")
     except Exception as exc:
-        # Fallback pool so your Layer 2 never runs completely blank if GitHub goes down
-        fallback_seed = ["씨발", "개새끼", "좆같은", "병신", "존나"]
-        _KO_STATIC_WORDS.update(fallback_seed)
-        print(f"⚠️  Could not fetch Korean word list ({exc}). Loaded local fallback seed.")
+        print(f"⚠️  Could not fetch Korean word list ({exc}). Using local fallback seed.")
         
 _load_static_korean_wordlist()
 
@@ -540,16 +538,7 @@ def profanity_check_tool(text: str) -> Dict[str, Any]:
             censored   = _bp.censor(text)
             status     = 'PROFANE'
 
-    return {
-        'is_profane': is_profane,
-        'censored':   censored,
-        'reason':     reason,
-        'status':     status,
-        'layer':      layer,
-        'categories': categories,
-    }
-
-# ── Layer 4 : GPT-4o-Mini Verification ──────────────────────────────────
+    # ── Layer 4 : GPT-4o-Mini Verification ───────────────────────────────
     if not is_profane:
         llm_result = _llm_profanity_check(text)
         if llm_result['is_profane']:
@@ -558,8 +547,7 @@ def profanity_check_tool(text: str) -> Dict[str, Any]:
             layer      = 'gpt_4o_mini'
             censored   = llm_result['censored']
             status     = 'PROFANE'
-            
-            # Map the response category safely
+
             cat_name = llm_result['category']
             if cat_name in categories:
                 categories[cat_name] = True
@@ -607,6 +595,8 @@ def new_chat_card_recommendations(
     last_20_msgs: Optional[str] = None
 ) -> Dict[str, Any]:
     
+    print(f"{target_categories=}")
+    print(f"{last_20_msgs}")
 
     # CRITICAL CHECK: Verify if data exists
     qdrant_path_obj = Path(QDRANT_PATH)
@@ -1210,14 +1200,31 @@ async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     profanity_result = profanity_check_tool(user_query)
     if profanity_result["is_profane"]:
         logger.warning("[1/5] Profanity DETECTED (layer=%s): %s → blocking request", profanity_result["layer"], profanity_result["reason"])
-        return {
-            "error": "profanity_detected",
-            "status": "PROFANE",
-            "reason": profanity_result["reason"],
-            "censored": profanity_result["censored"],
-            "layer": profanity_result["layer"],
-            "categories": profanity_result["categories"],
-        }
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "profanity_detected",
+                "status": "PROFANE",
+                "reason": profanity_result["reason"],
+                "censored": profanity_result["censored"],
+                "layer": profanity_result["layer"],
+                "categories": profanity_result["categories"],
+            },
+        )
+
+    # ── 0b. User-query bias gate ──────────────────────────────────────────────
+    user_bias_result = check_content_bias(user_query, classifier)
+    if user_bias_result.get("is_biased", False):
+        logger.warning("[1/5] User query BIAS DETECTED: %s → blocking request", user_bias_result.get("reason", ""))
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "biased_query",
+                "status": "BIASED",
+                "reason": user_bias_result.get("reason", ""),
+                "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
+            },
+        )
 
     # ── Unpack payload (session state comes from caller, not DB) ──────────────
     user_id         = payload["user_id"]
@@ -1713,6 +1720,8 @@ async def chat(req: ChatRequest):
             result.get("routing"), result.get("history_was_compressed"), result.get("prompt_tokens"),
         )
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         tb = traceback.format_exc()
         logger.error("Error in /chat:\n%s", tb)
