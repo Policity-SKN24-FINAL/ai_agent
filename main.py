@@ -110,8 +110,9 @@ async def health():
 
 
 # 라우터 등록 — 순환 임포트 방지를 위해 app 정의 이후에 임포트
-from api import debate_router, chatbot_router, cards_router  # noqa: E402
+from api import debate_router, chatbot_router, cards_router, embed_router  # noqa: E402
 
 app.include_router(debate_router, prefix="/debate")
 app.include_router(chatbot_router)
 app.include_router(cards_router)
+app.include_router(embed_router)
