@@ -19,11 +19,27 @@ DB_URL = os.getenv(
     f"sqlite:///{Path(__file__).parent / 'politalk_dev.db'}"
 )
 
-DB_HOST     = os.getenv("DB_HOST",     "localhost")
+# ── 임베딩 모델 ───────────────────────────────────────────────────────────────
+# [현재] 로컬 SentenceTransformer (jhgan/ko-sroberta-multitask)
+# [추후] RunPod 서버로 전환 시 retriever.py의 _embed() 함수만 교체하면 됨
+#        .env에 RUNPOD_EMBED_URL, RUNPOD_API_KEY 추가 필요
+EMBEDDING_MODEL = "jhgan/ko-sroberta-multitask"  # 768d dense
+EMBEDDING_DIM   = 768
+
+# chatbot.py 하위 호환용 (EMBEDDING_MODELS["ko-sroberta"] 키로 접근)
+EMBEDDING_MODELS: dict[str, str] = {
+    "ko-sroberta": EMBEDDING_MODEL,
+}
+
+# ── Qdrant ───────────────────────────────────────────────────────────────────
+QDRANT_URL = os.getenv("QDRANT_URL", "http://qdrant:6333")
+
+# ── RDB (MySQL / SQLite fallback) ────────────────────────────────────────────
+DB_HOST     = os.getenv("DB_HOST", "localhost")
 DB_PORT     = int(os.getenv("DB_PORT", "3306"))
-DB_USER     = os.getenv("DB_USER",     "root")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "")
-DB_NAME     = os.getenv("DB_NAME",     "politalk")
+DB_USER     = os.getenv("DB_USER", "root")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
+DB_NAME     = os.getenv("DB_NAME")
 
 # MySQL 연결 문자열 (환경변수 개별 설정 시 사용)
 def mysql_url() -> str:
