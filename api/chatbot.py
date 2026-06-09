@@ -1,26 +1,22 @@
 """
 api/chatbot.py
 POLICITY 챗봇 FastAPI 라우터
+
+POST /chat/message          — 챗봇 응답 (단일)
+POST /chat/recommendations  — 첫 채팅 카드 추천
 """
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 
-from config import CHAT_MAX_INPUT_CHARS
-from agents.chatbot import (
-    chat,
-    chat_stream,
-    get_card_recommendations,
-    new_session,
-    remove_session,
-    get_sessions,
-    get_history,
+from agents.chatbot.chatbot import (
+    ChatBlockedError,
+    handle_chat_request,
+    new_chat_card_recommendations,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,186 +24,113 @@ router = APIRouter(prefix="/chat", tags=["chatbot"])
 
 
 # ── 스키마 ───────────────────────────────────────────────────────────────────
-class SessionCreateRequest(BaseModel):
-    user_id: Optional[int] = None
-
-
-class SessionResponse(BaseModel):
-    session_id: int
-
 
 class ChatRequest(BaseModel):
-    session_id: int
-    message: str = Field(..., min_length=1)
+    user_id:   str
+    user_query: str
 
-    @field_validator("message")
-    @classmethod
-    def validate_length(cls, v: str) -> str:
-        if len(v) > CHAT_MAX_INPUT_CHARS:
-            raise ValueError(f"메시지는 {CHAT_MAX_INPUT_CHARS}자 이하여야 합니다.")
-        return v.strip()
+    card_id:         Optional[str] = None
+    chat_session_id: Optional[str] = None
 
-
-class ChatResponse(BaseModel):
-    session_id: int
-    reply: str
-
-
-class MessageItem(BaseModel):
-    role: str
-    content: str
-
-
-class HistoryResponse(BaseModel):
-    session_id: int
-    messages: list[MessageItem]
-
-
-class CardItem(BaseModel):
-    id: Optional[str] = None
-    title: Optional[str] = None
-    summary: Optional[str] = None
-    score: Optional[float] = None
-
-
-class RecommendResponse(BaseModel):
-    session_id: int
-    cards: list[CardItem]
-
-
-class SessionListResponse(BaseModel):
-    sessions: list[dict]
-
-
-# ── 세션 관리 ─────────────────────────────────────────────────────────────────
-@router.post("/sessions", response_model=SessionResponse, summary="새 채팅 세션 생성")
-async def create_session(body: SessionCreateRequest):
-    """새로운 채팅 세션을 생성합니다."""
-    try:
-        session_id = new_session(user_id=body.user_id)
-        return SessionResponse(session_id=session_id)
-    except Exception as e:
-        logger.exception("세션 생성 오류")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/sessions", response_model=SessionListResponse, summary="세션 목록 조회")
-async def list_sessions(user_id: Optional[int] = Query(None)):
-    """사용자의 채팅 세션 목록을 반환합니다."""
-    try:
-        sessions = get_sessions(user_id=user_id)
-        return SessionListResponse(sessions=sessions)
-    except Exception as e:
-        logger.exception("세션 목록 조회 오류")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.delete("/sessions/{session_id}", summary="채팅 세션 삭제")
-async def delete_session(session_id: int):
-    """채팅 세션과 대화 기록을 삭제합니다."""
-    try:
-        remove_session(session_id)
-        return {"deleted": True, "session_id": session_id}
-    except Exception as e:
-        logger.exception("세션 삭제 오류")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ── 대화 기록 ─────────────────────────────────────────────────────────────────
-@router.get(
-    "/sessions/{session_id}/history",
-    response_model=HistoryResponse,
-    summary="대화 기록 조회",
-)
-async def get_chat_history(session_id: int):
-    """세션의 전체 대화 기록을 반환합니다."""
-    try:
-        messages = get_history(session_id)
-        return HistoryResponse(
-            session_id=session_id,
-            messages=[MessageItem(**m) for m in messages],
-        )
-    except Exception as e:
-        logger.exception("대화 기록 조회 오류")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ── 채팅 (단일 응답) ──────────────────────────────────────────────────────────
-@router.post("/message", response_model=ChatResponse, summary="챗봇 메시지 전송")
-async def send_message(body: ChatRequest):
-    """
-    사용자 메시지를 전송하고 챗봇 응답을 반환합니다.
-
-    - RAG(검색 증강 생성)로 관련 뉴스·정책을 검색한 후 답변합니다.
-    - 최근 대화 기록을 유지하여 맥락을 보존합니다.
-    """
-    try:
-        reply = await chat(
-            session_id=body.session_id,
-            user_message=body.message,
-        )
-        return ChatResponse(session_id=body.session_id, reply=reply)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        logger.exception("챗봇 응답 오류")
-        raise HTTPException(status_code=500, detail="챗봇 응답 중 오류가 발생했습니다.")
-
-
-# ── 채팅 (스트리밍) ───────────────────────────────────────────────────────────
-@router.post("/message/stream", summary="챗봇 스트리밍 응답 (SSE)")
-async def send_message_stream(body: ChatRequest):
-    """
-    Server-Sent Events 방식으로 챗봇 응답을 스트리밍합니다.
-
-    클라이언트는 `text/event-stream`으로 수신하며, 각 청크는 `data: <text>\\n\\n` 형식입니다.
-    """
-
-    async def sse_generator():
-        try:
-            async for chunk in chat_stream(
-                session_id=body.session_id,
-                user_message=body.message,
-            ):
-                # SSE 형식: data: <내용>\n\n
-                yield f"data: {chunk}\n\n"
-        except ValueError as e:
-            yield f"event: error\ndata: {e}\n\n"
-        except Exception as e:
-            logger.exception("스트리밍 오류")
-            yield "event: error\ndata: 응답 중 오류가 발생했습니다.\n\n"
-        finally:
-            yield "event: done\ndata: [DONE]\n\n"
-
-    return StreamingResponse(
-        sse_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # Nginx 버퍼링 비활성화
-        },
+    chat_history: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Prior turns [{role, content}]; loaded from MySQL by Django.",
+    )
+    chat_summary: Optional[str] = Field(
+        default=None,
+        description="Existing compressed summary string from MySQL.",
+    )
+    daily_life_conversation_count: int = Field(
+        default=0,
+        description="Running casual-turn counter; persisted by Django.",
     )
 
 
-# ── 카드 추천 ─────────────────────────────────────────────────────────────────
-@router.post(
-    "/recommend",
-    response_model=RecommendResponse,
-    summary="관련 정책 카드 추천",
-)
-async def recommend_cards(body: ChatRequest):
+class ChatResponse(BaseModel):
+    chat_session_id: str
+    card_id:         Optional[str] = None
+
+    routing:       str
+    intent_reason: Optional[str] = None
+
+    answer:          Optional[str]       = None
+    recommendations: Optional[List[str]] = None
+    extra_context:   Optional[str]       = None
+
+    chat_history:                  List[Dict[str, Any]]
+    chat_summary:                  str
+    daily_life_conversation_count: int
+
+    history_was_compressed: bool
+    model:                  str
+    prompt_tokens:          int
+
+
+class RecommendationRequest(BaseModel):
+    user_id:           int
+    target_categories: List[str]
+    last_20_msgs:      Optional[str] = None
+
+
+class CardHit(BaseModel):
+    id:      str
+    score:   Optional[float] = None
+    title:   Optional[str]   = None
+    payload: Optional[Dict]  = None
+
+
+class RecommendationResponse(BaseModel):
+    user_id: int
+    results: List[CardHit]
+    total:   int
+
+
+# ── 엔드포인트 ────────────────────────────────────────────────────────────────
+
+@router.post("/message", response_model=ChatResponse, summary="챗봇 메시지 전송")
+async def send_message(body: ChatRequest):
     """
-    사용자 메시지와 관련된 정책 카드를 추천합니다.
+    사용자 메시지를 받아 의도를 분류하고 답변 또는 카드 추천을 반환합니다.
+
+    Django가 chat_history / chat_summary / daily_life_conversation_count를
+    MySQL에서 로드해 전달하고, 응답의 갱신값을 다시 저장해야 합니다.
+
+    routing 값:
+      - daily_life   → 일상 대화 응답; count +1
+      - card_inquiry → RAG 기반 카드·정책 답변
+      - recommend    → 카드 추천 (count >= 3 또는 주제 이탈)
     """
     try:
-        cards = await get_card_recommendations(
-            session_id=body.session_id,
-            query=body.message,
+        result = await handle_chat_request(body.model_dump())
+        return result
+    except ChatBlockedError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    except Exception as e:
+        logger.exception("챗봇 응답 오류")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/recommendations", response_model=RecommendationResponse, summary="첫 채팅 카드 추천")
+async def recommend_cards(body: RecommendationRequest):
+    """
+    Django가 사용자 관심사 카테고리를 넘기면, Qdrant cards 컬렉션에서
+    관련 카드를 검색해 반환합니다. (첫 채팅 / 신규 세션 전용)
+    """
+    try:
+        raw  = new_chat_card_recommendations(
+            target_categories=body.target_categories,
+            last_20_msgs=body.last_20_msgs,
         )
-        return RecommendResponse(
-            session_id=body.session_id,
-            cards=[CardItem(**c) for c in cards],
-        )
+        hits = [
+            CardHit(
+                id      = str(point.id),
+                score   = getattr(point, "score", None),
+                title   = point.payload.get("title") if point.payload else None,
+                payload = point.payload,
+            )
+            for point in raw["results"]
+        ]
+        return RecommendationResponse(user_id=body.user_id, results=hits, total=len(hits))
     except Exception as e:
         logger.exception("카드 추천 오류")
         raise HTTPException(status_code=500, detail=str(e))
