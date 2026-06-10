@@ -49,17 +49,36 @@ EMBED_MODEL_KEY=ko-sroberta
 
 ### 방법 1 — 로컬 직접 실행 (개발·테스트)
 
-> Qdrant를 별도로 띄운 뒤 ai_agent FastAPI 서버를 실행합니다.
+> Qdrant를 docker-compose로 띄운 뒤 ai_agent FastAPI 서버를 실행합니다.
 
 ```bash
-# 1. Qdrant 실행 (Docker 필요)
-docker run -d -p 6333:6333 -p 6334:6334 qdrant/qdrant:v1.9.0
-
-# 2. 의존성 설치
+# 1. Qdrant 실행 (docker-compose 사용 — 데이터 영구 보존)
 cd ai_agent
-pip install -r requirements.txt
+docker-compose up -d qdrant
+```
 
-# 3. FastAPI 서버 실행 (포트 8001)
+> ⚠️ **`docker run` 대신 반드시 `docker-compose up -d qdrant`를 사용하세요.**  
+> `docker run`으로 실행하면 컨테이너 재시작 시 벡터 데이터가 모두 사라집니다.  
+> docker-compose는 `./qdrant_storage:/qdrant/storage` 바인드 마운트로 데이터를 영구 보존합니다.
+
+```bash
+# 2. 최초 실행 시에만: 노란봉투법 뉴스 데이터 업로드
+python upload_yellow_envelope.py
+```
+
+> ✅ `qdrant_storage/` 디렉토리에 데이터가 이미 있으면 이 단계는 건너뜁니다.
+
+```bash
+# 3. 의존성 설치
+pip install -r requirements.txt
+```
+
+> ⚠️ **`qdrant-client==1.9.2`** 를 사용해야 합니다.  
+> Qdrant 서버 v1.9.0과 클라이언트 v1.10+ 이상은 호환되지 않습니다 (`/query` API 미지원).  
+> requirements.txt에 `qdrant-client==1.9.2`가 명시되어 있는지 확인하세요.
+
+```bash
+# 4. FastAPI 서버 실행 (포트 8001)
 uvicorn main:app --host 0.0.0.0 --port 8001 --reload
 ```
 
