@@ -50,6 +50,7 @@ class PolicySource(BaseModel):
 class PolicyCardRequest(BaseModel):
     source:           PolicySource
     related_articles: List[Article] = []
+    related_laws: List[dict] = []
 
 class BillSource(BaseModel):
     id:      str = ""
@@ -110,6 +111,7 @@ async def generate_policy_card(
     result = gen.run(
         source           = req.source.model_dump(),
         related_articles = [a.model_dump() for a in req.related_articles],
+        related_laws     = req.related_laws,
         card_type        = "POLICY",
         save             = True,
     )
