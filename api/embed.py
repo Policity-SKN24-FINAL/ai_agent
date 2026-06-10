@@ -12,7 +12,7 @@ api/embed.py
 """
 import asyncio
 import logging
-from typing import List, Optional
+from typing import List, Optional  # Optional kept for EmbedResponse fields
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
@@ -42,16 +42,16 @@ def _chunk_text(text: str, chunk_size: int, overlap: int) -> List[str]:
 
 class EmbedRequest(BaseModel):
     text: str = Field(..., min_length=1, description="임베딩할 텍스트")
-    chunk_size: Optional[int] = Field(
-        None, gt=0, description="청크당 최대 글자 수. None이면 청킹하지 않음"
+    chunk_size: int = Field(
+        500, gt=0, description="청크당 최대 글자 수 (기본값 500)"
     )
     chunk_overlap: int = Field(
-        0, ge=0, description="인접 청크 간 겹치는 글자 수 (기본값 0)"
+        50, ge=0, description="인접 청크 간 겹치는 글자 수 (기본값 50)"
     )
 
     @model_validator(mode="after")
     def overlap_must_be_smaller_than_chunk(self) -> "EmbedRequest":
-        if self.chunk_size is not None and self.chunk_overlap >= self.chunk_size:
+        if self.chunk_overlap >= self.chunk_size:
             raise ValueError("chunk_overlap must be less than chunk_size")
         return self
 
@@ -82,12 +82,6 @@ async def embed_text(req: EmbedRequest):
     try:
         loop = asyncio.get_event_loop()
 
-        if req.chunk_size is None:
-            # ── 청킹 없음: 기존 동작 유지 ──────────────────────────────
-            vector = await loop.run_in_executor(None, _embed, req.text)
-            return EmbedResponse(embedding=vector, dim=len(vector))
-
-        # ── 청킹 있음 ──────────────────────────────────────────────────
         texts = _chunk_text(req.text, req.chunk_size, req.chunk_overlap)
         chunk_results: List[ChunkEmbedding] = []
         for i, chunk in enumerate(texts):
