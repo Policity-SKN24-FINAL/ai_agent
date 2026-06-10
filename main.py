@@ -20,8 +20,7 @@ import aiosqlite
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-# from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from openai import OpenAI
 from qdrant_client import QdrantClient
 
@@ -70,7 +69,7 @@ async def lifespan(app: FastAPI):
     aio_conn = await aiosqlite.connect(checkpoint_path)
     await aio_conn.execute("PRAGMA journal_mode=DELETE")
     await aio_conn.commit()
-    async_saver = SqliteSaver(aio_conn)
+    async_saver = AsyncSqliteSaver(aio_conn)
 
     graph, _ = build_debate_graph(
         vector_client=qdrant_client,
