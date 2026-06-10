@@ -14,8 +14,7 @@ services:
       # (이미 데이터가 있는 qdrant_storage/ 디렉터리를 재사용)
       - ./qdrant_storage:/qdrant/storage
     depends_on:
-      qdrant:
-        condition: service_healthy
+      - qdrant
     # --reload 제거: 프로덕션에서는 불필요, 로컬 개발 시만 추가
     command: uvicorn main:app --host 0.0.0.0 --port 8001
     healthcheck:
