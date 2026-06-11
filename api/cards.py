@@ -93,7 +93,7 @@ async def generate_news_card(
 
     return CardResponse(
         card_type    = "NEWS",
-        qdrant_id    = result.get("card_id"),
+        qdrant_id    = str(result.get("card_id")),
         title        = result.get("title", ""),
         intro        = result.get("intro", ""),
         debate_topic = result.get("debate_topic", ""),
@@ -121,7 +121,7 @@ async def generate_policy_card(
 
     return CardResponse(
         card_type = "POLICY",
-        qdrant_id = result.get("card_id"),
+        qdrant_id = str(result.get("card_id")),
         title     = result.get("title", ""),
         tabs      = result.get("tabs", {}),
     )
