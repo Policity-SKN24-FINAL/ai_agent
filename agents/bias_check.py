@@ -148,7 +148,7 @@ class BiasClassifier:
             self.torch = torch
             self.np    = np
             self.device    = "cuda" if torch.cuda.is_available() else "cpu"
-            self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
+            self.tokenizer = AutoTokenizer.from_pretrained(model_dir, use_fast=False)
             self.model     = AutoModelForSequenceClassification.from_pretrained(model_dir)
             self.model.eval()
             self.model.to(self.device)
