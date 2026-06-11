@@ -138,7 +138,7 @@ class BiasClassifier:
 
     LABEL_MAP = {0: "진보", 1: "보수", 2: "중립"}
 
-    def __init__(self, model_dir: str = "BarryKim34/kr-electra-political-bias",
+    def __init__(self, model_dir: str = "BarryKim34/kr-electra-political-bias-v2",
                  max_length: int = 256):
         try:
             import torch
