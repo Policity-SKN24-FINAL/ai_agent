@@ -397,4 +397,5 @@ class NodeManager:
             logger.info(f"[save] 뉴스 카드 #{card_id} Qdrant 저장 완료")
             return {"card_id": card_id}
         except Exception as e:
+            logger.error(f"[save] Qdrant 저장 실패: {e}")
             return {"error": str(e)}
