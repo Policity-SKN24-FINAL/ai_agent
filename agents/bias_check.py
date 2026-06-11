@@ -143,12 +143,12 @@ class BiasClassifier:
         try:
             import torch
             import numpy as np
-            from transformers import AutoTokenizer, AutoModelForSequenceClassification
+            from transformers import ElectraTokenizer, AutoModelForSequenceClassification
 
             self.torch = torch
             self.np    = np
             self.device    = "cuda" if torch.cuda.is_available() else "cpu"
-            self.tokenizer = AutoTokenizer.from_pretrained(model_dir, use_fast=False)
+            self.tokenizer = ElectraTokenizer.from_pretrained(model_dir)
             self.model     = AutoModelForSequenceClassification.from_pretrained(model_dir)
             self.model.eval()
             self.model.to(self.device)
