@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/chat", tags=["chatbot"])
 
 
+def _get_qdrant_client():
+    from main import _state
+    qdrant_client = _state.get("qdrant_client")
+    if qdrant_client is None:
+        raise HTTPException(status_code=503, detail="Qdrant 초기화 중입니다.")
+    return qdrant_client
+
+
 # ── 스키마 ───────────────────────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
@@ -101,7 +109,7 @@ async def send_message(body: ChatRequest):
       - recommend    → 카드 추천 (count >= 3 또는 주제 이탈)
     """
     try:
-        result = await handle_chat_request(body.model_dump())
+        result = await handle_chat_request(body.model_dump(), qdrant_client=_get_qdrant_client())
         return result
     except ChatBlockedError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
@@ -120,6 +128,7 @@ async def recommend_cards(body: RecommendationRequest):
         raw  = new_chat_card_recommendations(
             target_categories=body.target_categories,
             last_20_msgs=body.last_20_msgs,
+            qdrant_client=_get_qdrant_client(),
         )
         hits = [
             CardHit(
