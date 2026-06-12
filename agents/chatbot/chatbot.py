@@ -14,12 +14,11 @@ import os
 import re
 import urllib.request
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAI
-from qdrant_client import QdrantClient, models
+from qdrant_client import models
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 from sentence_transformers import SentenceTransformer
 
@@ -36,29 +35,11 @@ logger = logging.getLogger(__name__)
 OPENAI_API_KEY   = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL     = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 EMBED_MODEL      = os.getenv("EMBED_MODEL", "jhgan/ko-sroberta-multitask")
-QDRANT_PATH      = os.getenv("QDRANT_PATH", str(Path(__file__).resolve().parents[2] / "qdrant_storage"))
 MAX_BIAS_RETRIES = 2
 TOP_K_RAG        = 5
 TOP_K_RECOMMEND  = 3
 RECENT_TURNS_KEEP = int(os.getenv("RECENT_TURNS_KEEP") or 4)
 SUMMARY_THRESHOLD = int(os.getenv("SUMMARY_THRESHOLD") or 10)
-
-# ── Qdrant path verification (fails fast at startup if storage is missing) ────
-REQUIRED_COLLECTIONS = {"hate_speech", "cards", "policity_docs"}
-
-if not os.path.isdir(QDRANT_PATH):
-    raise FileNotFoundError(f"Qdrant storage path not found: {os.path.abspath(QDRANT_PATH)}")
-
-_collections_dir = os.path.join(QDRANT_PATH, "collections")
-if not os.path.isdir(_collections_dir):
-    raise FileNotFoundError(f"Qdrant collections folder missing inside: {QDRANT_PATH}")
-
-_missing = REQUIRED_COLLECTIONS - set(os.listdir(_collections_dir))
-if _missing:
-    raise FileNotFoundError(
-        f"Missing required Qdrant collections: {list(_missing)}\n"
-        f"Found: {list(os.listdir(_collections_dir))}"
-    )
 
 # ── Embedding model (loaded once at startup) ──────────────────────────────────
 logger.info("Loading embedding model: %s", EMBED_MODEL)
@@ -361,44 +342,38 @@ def profanity_check_tool(text: str) -> Dict[str, Any]:
 def new_chat_card_recommendations(
     target_categories: List[str],
     last_20_msgs: Optional[str] = None,
+    qdrant_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     top_k  = int(os.getenv("TOP_K_RECOMMEND", "3"))
-    client = QdrantClient(path=str(QDRANT_PATH))
-    try:
-        category_conditions = [
-            models.FieldCondition(key="content", match=models.MatchText(text=cat))
-            for cat in target_categories
-        ]
+    client = qdrant_client
+    category_conditions = [
+        models.FieldCondition(key="content", match=models.MatchText(text=cat))
+        for cat in target_categories
+    ]
 
-        if last_20_msgs:
-            query_vector   = _model.encode(last_20_msgs).tolist()
-            search_results = client.query_points(
-                collection_name="cards",
-                query=query_vector,
-                query_filter=models.Filter(should=category_conditions),
-                limit=top_k,
-                with_payload=True,
-            ).points
-        else:
-            search_results = client.scroll(
-                collection_name="cards",
-                scroll_filter=models.Filter(should=category_conditions),
-                limit=top_k,
-                with_payload=True,
-            )[0]
+    if last_20_msgs:
+        query_vector   = _model.encode(last_20_msgs).tolist()
+        search_results = client.search(
+            collection_name="policity_cards",
+            query_vector=query_vector,
+            query_filter=models.Filter(should=category_conditions),
+            limit=top_k,
+            with_payload=True,
+        )
+    else:
+        search_results = client.scroll(
+            collection_name="policity_cards",
+            scroll_filter=models.Filter(should=category_conditions),
+            limit=top_k,
+            with_payload=True,
+        )[0]
 
-        return {"results": search_results}
-    finally:
-        client.close()
+    return {"results": search_results}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Qdrant helpers
 # ══════════════════════════════════════════════════════════════════════════════
-
-def get_qdrant_client() -> QdrantClient:
-    return QdrantClient(path=str(QDRANT_PATH))
-
 
 def embed(text: str) -> List[float]:
     return _model.encode(text).tolist()
@@ -408,24 +383,25 @@ def recommend_cards_tool(
     user_query: str,
     exclude_card_id: Optional[str],
     top_k: int = 3,
+    qdrant_client=None,
 ) -> Dict:
-    """Semantic search over the cards collection, excluding the current card."""
+    """Semantic search over the policity_cards collection, excluding the current card."""
     logger.info("[recommend_cards_tool] query='%s' | exclude=%s | top_k=%d",
                 user_query[:60], exclude_card_id, top_k)
-    qdrant    = get_qdrant_client()
+    qdrant    = qdrant_client
     query_vec = embed(user_query)
 
     must_not = []
     if exclude_card_id:
         must_not.append(FieldCondition(key="card_id", match=MatchValue(value=exclude_card_id)))
 
-    hits = qdrant.query_points(
-        collection_name="cards",
-        query=query_vec,
+    hits = qdrant.search(
+        collection_name="policity_cards",
+        query_vector=query_vec,
         query_filter=Filter(must_not=must_not) if must_not else None,
         limit=top_k,
         with_payload=True,
-    ).points
+    )
     recommendations = [
         {"card_id": str(h.payload.get("card_id", h.id)), "score": h.score}
         for h in hits
@@ -439,9 +415,9 @@ def _build_card_context(payload: Dict) -> str:
     )
 
 
-def _fetch_card_by_id(card_id: str, collection_name: str = "cards") -> Dict:
+def _fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdrant_client=None) -> Dict:
     logger.info("[_fetch_card_by_id] card_id='%s' collection='%s'", card_id, collection_name)
-    qdrant  = get_qdrant_client()
+    qdrant  = qdrant_client
     results = qdrant.scroll(
         collection_name=collection_name,
         scroll_filter=Filter(must=[FieldCondition(key="card_id", match=MatchValue(value=card_id))]),
@@ -453,16 +429,16 @@ def _fetch_card_by_id(card_id: str, collection_name: str = "cards") -> Dict:
     return points[0].payload if points else {}
 
 
-async def _search_policy_docs(user_query: str, top_k: int = 5) -> str:
-    qdrant    = get_qdrant_client()
+async def _search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None) -> str:
+    qdrant    = qdrant_client
     query_vec = embed(user_query)
     try:
-        hits    = qdrant.query_points(
-            collection_name="policy_docs",
-            query=query_vec,
+        hits    = qdrant.search(
+            collection_name="policity_docs",
+            query_vector=query_vec,
             limit=top_k,
             with_payload=True,
-        ).points
+        )
         url_keys = {"url", "link", "source", "href", "출처"}
         lines    = []
         for i, h in enumerate(hits, 1):
@@ -475,7 +451,7 @@ async def _search_policy_docs(user_query: str, top_k: int = 5) -> str:
             url_part = next(
                 (f"url: {payload[k]}" for k in url_keys if k in payload and payload[k]), ""
             )
-            line = f"[{i}] (policy_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
+            line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
             if url_part:
                 line += f" | {url_part}"
             lines.append(line)
@@ -509,8 +485,12 @@ async def generate_answer_tool(
     if extra_context:
         context_block += f"\n\nRelated policy documents:\n{extra_context}"
 
+    valid_history = [
+        m for m in chat_history
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") and "content" in m
+    ]
     messages  = [{"role": "system", "content": system_content}]
-    messages += chat_history
+    messages += valid_history
     messages.append({"role": "user", "content": f"{context_block}\n\nQuestion: {user_query}"})
 
     response = await openai_client.chat.completions.create(
@@ -529,7 +509,8 @@ async def _summarise_history(
     chat_history: List[Dict],
     existing_summary: Optional[str] = None,
 ) -> str:
-    turns_text  = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in chat_history)
+    valid_msgs  = [m for m in chat_history if isinstance(m, dict) and "role" in m and "content" in m]
+    turns_text  = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in valid_msgs)
     prior_block = f"Prior summary:\n{existing_summary}\n\n" if existing_summary else ""
     response = await openai_client.chat.completions.create(
         model=OPENAI_MODEL,
@@ -622,7 +603,7 @@ If intent is daily_life, reply must not exceed 1,500 characters."""
 #  Main entry point
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Dict[str, Any]:
     """
     Core chatbot logic called by the API layer.
 
@@ -690,7 +671,7 @@ async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     # ── Fetch card context ────────────────────────────────────────────────────
     card_context = ""
     if card_id:
-        card_payload = _fetch_card_by_id(card_id)
+        card_payload = _fetch_card_by_id(card_id, qdrant_client=qdrant_client)
         card_context = _build_card_context(card_payload)
         if not card_payload:
             logger.warning("card_id '%s' not found in Qdrant", card_id)
@@ -725,7 +706,7 @@ async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
     if intent == "daily_life":
         updated_count = daily_life_conversation_count + 1
         if updated_count >= 3:
-            rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3)
+            rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3, qdrant_client=qdrant_client)
             recommended_ids = [r["card_id"] for r in rec_result["recommendations"]]
             result.update({
                 "routing":                       "recommend",
@@ -741,7 +722,7 @@ async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         daily_life_conversation_count = result["daily_life_conversation_count"]
 
     elif intent == "recommend":
-        rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3)
+        rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3, qdrant_client=qdrant_client)
         recommended_ids = [r["card_id"] for r in rec_result["recommendations"]]
         result.update({
             "routing":                       "recommend",
@@ -750,7 +731,7 @@ async def handle_chat_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     else:  # card_inquiry
-        extra_context = await _search_policy_docs(user_query)
+        extra_context = await _search_policy_docs(user_query, qdrant_client=qdrant_client)
         answer        = None
         for attempt in range(MAX_BIAS_RETRIES + 1):
             generation   = await generate_answer_tool(
