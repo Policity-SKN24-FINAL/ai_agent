@@ -485,8 +485,12 @@ async def generate_answer_tool(
     if extra_context:
         context_block += f"\n\nRelated policy documents:\n{extra_context}"
 
+    valid_history = [
+        m for m in chat_history
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") and "content" in m
+    ]
     messages  = [{"role": "system", "content": system_content}]
-    messages += chat_history
+    messages += valid_history
     messages.append({"role": "user", "content": f"{context_block}\n\nQuestion: {user_query}"})
 
     response = await openai_client.chat.completions.create(
@@ -505,7 +509,8 @@ async def _summarise_history(
     chat_history: List[Dict],
     existing_summary: Optional[str] = None,
 ) -> str:
-    turns_text  = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in chat_history)
+    valid_msgs  = [m for m in chat_history if isinstance(m, dict) and "role" in m and "content" in m]
+    turns_text  = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in valid_msgs)
     prior_block = f"Prior summary:\n{existing_summary}\n\n" if existing_summary else ""
     response = await openai_client.chat.completions.create(
         model=OPENAI_MODEL,
