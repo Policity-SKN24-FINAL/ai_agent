@@ -1,19 +1,30 @@
 """
 api/debate.py
-토론 API 라우터
+토론 API 라우터 (엔드포인트 통합 버전)
 
-엔드포인트:
-  POST /debate/sessions                          토론 세션 생성 + 초기 state 저장
-  GET  /debate/sessions/{session_id}/stream      SSE: 다음 interrupt까지 실행 스트리밍
-  POST /debate/sessions/{session_id}/input       사용자 발언 입력 (user_turn)
-  POST /debate/sessions/{session_id}/action      사용자 선택 (next / extra / question)
-  GET  /debate/sessions/{session_id}/state       현재 LangGraph 상태 조회
+엔드포인트 (2개):
+  POST /debate/sessions/{session_id}          통합 명령 — body의 action으로 분기
+  GET  /debate/sessions/{session_id}/stream   SSE 스트리밍 (첫 이벤트로 현재 state 전송)
+
+왜 2개인가:
+  - create / input / action / question 은 전부 LangGraph state를 갱신하는
+    JSON 명령(POST, 즉시 반환)이라 하나의 POST로 통합.
+  - /stream 은 SSE(text/event-stream)로 서버가 다수 이벤트를 push 하는
+    long-lived GET 연결 → 응답 모델·HTTP 메서드·프록시 설정이 근본적으로
+    달라 단일 핸들러로 합칠 수 없으므로 분리 유지.
+  - 구 GET /state 는 제거하고, /stream 의 첫 이벤트(type="state")로 흡수.
+
+action 별 body:
+  create   : {"action": "create",   "policy_card": {...}, "mode": "...", "difficulty"?: "...", "user_stance"?: "..."}
+  input    : {"action": "input",    "user_input": "..."}
+  choice   : {"action": "choice",   "user_action": "next|extra|question", "question_target"?: "pro|con"}
+  question : {"action": "question", "user_input": "...", "question_target": "pro|con"}
 
 흐름:
-  1. POST /sessions → initial_state 생성 → graph에 저장 (첫 invoke까지 실행)
-  2. GET  /sessions/{id}/stream → SSE: interrupt까지 스트리밍
-  3. POST /sessions/{id}/input or /action → state update
-  4. 다시 GET /sessions/{id}/stream → 재개 → 반복
+  1. POST .../{id} {action:"create"}                  → initial_state 저장
+  2. GET  .../{id}/stream                             → SSE: state 이벤트 + interrupt까지 스트리밍
+  3. POST .../{id} {action:"input"|"choice"|"question"} → state update
+  4. 다시 GET .../{id}/stream → 재개 → 반복
 """
 import asyncio
 import json
@@ -30,28 +41,26 @@ logger = logging.getLogger(__name__)
 
 debate_router = APIRouter(tags=["debate"])
 
-# ── 요청 스키마 ──────────────────────────────────────────────────────────────
+# ── 통합 요청 스키마 ──────────────────────────────────────────────────────────
 
-class SessionCreateRequest(BaseModel):
-    debate_session_id: int
-    policy_card:       dict
-    mode:              str   # "ai_vs_ai" | "ai_vs_user"
-    difficulty:        str = "hard"
-    user_stance:       Optional[str] = None  # "pro" | "con" (ai_vs_user 전용)
+class DebateCommand(BaseModel):
+    """POST /sessions/{id} 통합 명령. action에 따라 사용하는 필드가 달라진다."""
+    action: str  # "create" | "input" | "choice" | "question"
 
+    # create 전용
+    policy_card: Optional[dict] = None
+    mode:        Optional[str]  = None              # "ai_vs_ai" | "ai_vs_user"
+    difficulty:  str            = "hard"
+    user_stance: Optional[str]  = None              # "pro" | "con" (ai_vs_user 전용)
 
-class UserInputRequest(BaseModel):
-    user_input: str
+    # input / question 공용
+    user_input:  Optional[str]  = None
 
+    # choice 전용
+    user_action: Optional[str]  = None              # "next" | "extra" | "question"
 
-class UserActionRequest(BaseModel):
-    user_action:     str            # "next" | "extra" | "question"
-    question_target: Optional[str] = None  # "pro" | "con"
-
-
-class QuestionRequest(BaseModel):
-    user_input:      str
-    question_target: str  # "pro" | "con"
+    # choice / question 공용
+    question_target: Optional[str] = None           # "pro" | "con"
 
 
 # ── 헬퍼 ────────────────────────────────────────────────────────────────────
@@ -77,20 +86,44 @@ def _make_sse(event_type: str, data: dict) -> str:
     return f"data: {json.dumps({'type': event_type, **data}, ensure_ascii=False)}\n\n"
 
 
-# ── 세션 생성 ────────────────────────────────────────────────────────────────
+# ── 통합 명령 엔드포인트 ──────────────────────────────────────────────────────
 
-@debate_router.post("/sessions")
-async def create_session(req: SessionCreateRequest):
+@debate_router.post("/sessions/{session_id}")
+async def debate_command(session_id: int, req: DebateCommand):
     """
-    LangGraph initial state 생성 후 첫 invoke (position stage까지 실행).
-    interrupt_before=['user_turn','user_choice'] 이므로
-    AI vs AI에서는 position 양측 발언 후 user_choice interrupt에서 중단.
+    토론 진행 명령을 action으로 분기 처리.
+      create   → LangGraph initial state 생성/저장
+      input    → user_turn interrupt 재개용 user_input 주입
+      choice   → user_choice interrupt 재개용 user_action 주입
+      question → AI vs AI 질문 직접 처리 (그래프 우회)
     """
-    graph = _get_graph()
-    config = _thread_config(req.debate_session_id)
+    handlers = {
+        "create":   _cmd_create,
+        "input":    _cmd_input,
+        "choice":   _cmd_choice,
+        "question": _cmd_question,
+    }
+    handler = handlers.get(req.action)
+    if handler is None:
+        raise HTTPException(status_code=400, detail=f"알 수 없는 action: {req.action}")
+    return await handler(session_id, req)
+
+
+# ── create: 세션 생성 ─────────────────────────────────────────────────────────
+
+async def _cmd_create(session_id: int, req: DebateCommand):
+    """
+    LangGraph initial state 생성 후 checkpoint에 저장.
+    실제 첫 발언 스트리밍은 이후 GET /stream 에서 진행.
+    """
+    if req.policy_card is None or req.mode is None:
+        raise HTTPException(status_code=400, detail="create에는 policy_card와 mode가 필요합니다.")
+
+    graph  = _get_graph()
+    config = _thread_config(session_id)
 
     initial_state = make_initial_state(
-        debate_id   = req.debate_session_id,
+        debate_id   = session_id,
         mode        = req.mode,
         difficulty  = req.difficulty,
         policy_card = req.policy_card,
@@ -98,125 +131,25 @@ async def create_session(req: SessionCreateRequest):
     )
 
     try:
-        # checkpoint에 initial state 저장만 (stream은 별도 GET /stream 에서)
         await graph.aupdate_state(config, initial_state)
     except Exception as e:
-        logger.error(f"세션 생성 실패 (id={req.debate_session_id}): {e}")
+        logger.error(f"세션 생성 실패 (id={session_id}): {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-    return {"debate_session_id": req.debate_session_id, "ok": True}
+    return {"debate_session_id": session_id, "ok": True}
 
 
-# ── SSE 스트리밍 ─────────────────────────────────────────────────────────────
+# ── input: 사용자 발언 입력 ───────────────────────────────────────────────────
 
-@debate_router.get("/sessions/{session_id}/stream")
-async def stream_session(session_id: int):
-    """
-    LangGraph를 재개하여 다음 interrupt 지점까지 실행하고
-    각 노드 출력을 SSE로 전송.
-
-    SSE 이벤트 타입:
-      message      - AI 발언 완료 (content, participant, msg_type, sources)
-      round_update - 라운드 변경 (stage, round)
-      waiting      - interrupt 발생, 사용자 입력/선택 대기
-      error        - 오류
-    """
-    graph  = _get_graph()
-    config = _thread_config(session_id)
-
-    async def event_generator():
-        # 스트리밍 시작 직전에 generation_start 이벤트 전송
-        # 클라이언트는 이 시점부터 실제 AI 생성 구간을 측정 가능
-        # (초기 로딩 = generation_start 수신 - 토론 시작 클릭)
-        import time as _time
-        yield _make_sse("generation_start", {"timestamp_ms": round(_time.time() * 1000)})
-
-        try:
-            async for chunk in graph.astream(None, config=config, stream_mode="updates"):
-                for node_name, node_output in chunk.items():
-                    if not isinstance(node_output, dict):
-                        continue
-
-                    # 새 메시지 이벤트
-                    new_messages = node_output.get("messages", [])
-                    for msg in new_messages:
-                        if msg.get("msg_type") == "summary":
-                            # summary는 content가 JSON 문자열
-                            try:
-                                summary_data = json.loads(msg["content"])
-                            except Exception:
-                                summary_data = {"raw": msg["content"]}
-                            yield _make_sse("summary", {"data": summary_data})
-                        else:
-                            yield _make_sse("message", {
-                                "participant":    msg.get("participant", ""),
-                                "msg_type":       msg.get("msg_type", ""),
-                                "content":        msg.get("content", ""),
-                                "sources":        msg.get("sources", []),
-                                "response_time_ms": node_output.get("last_speech_time_ms", 0),
-                            })
-
-                    # 라운드 변경 이벤트
-                    stage = node_output.get("current_stage")
-                    if stage:
-                        yield _make_sse("round_update", {
-                            "stage": stage,
-                            "round": _stage_to_round(stage),
-                        })
-
-                    # 사용자 입력 경고
-                    warning = node_output.get("user_input_warning")
-                    if warning:
-                        yield _make_sse("warning", {"message": warning})
-
-        except Exception as e:
-            logger.error(f"스트리밍 오류 (session={session_id}): {e}")
-            yield _make_sse("error", {"message": str(e)})
-            return
-
-        # 스트림 종료: interrupt 또는 완료
-        try:
-            snapshot = await graph.aget_state(config)
-            if snapshot and snapshot.next:
-                # interrupt 발생 — 사용자 입력/선택 대기
-                next_node = snapshot.next[0] if snapshot.next else ""
-                wait_type = "user_turn" if next_node == "user_turn" else "user_choice"
-                current_state = snapshot.values or {}
-                stage = current_state.get("current_stage", "")
-                if stage == "pro_round":
-                    extra_used = current_state.get("pro_extra_count", 0)
-                elif stage == "con_round":
-                    extra_used = current_state.get("con_extra_count", 0)
-                else:
-                    extra_used = 0
-                yield _make_sse("waiting", {
-                    "wait_type":       wait_type,
-                    "current_stage":   stage,
-                    "current_round":   current_state.get("current_round", 1),
-                    "extra_available": extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
-                })
-        except Exception as e:
-            logger.warning(f"상태 조회 실패: {e}")
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control":     "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-# ── 사용자 발언 입력 ─────────────────────────────────────────────────────────
-
-@debate_router.post("/sessions/{session_id}/input")
-async def user_input(session_id: int, req: UserInputRequest):
+async def _cmd_input(session_id: int, req: DebateCommand):
     """
     user_turn interrupt 재개용.
     user_input을 state에 주입 후 graph가 다음 interrupt까지 실행.
-    유효성 검사 결과 반환 (valid, warning).
+    유효성 결과는 이후 /stream에서 warning 이벤트로 전달됨.
     """
+    if req.user_input is None:
+        raise HTTPException(status_code=400, detail="input에는 user_input이 필요합니다.")
+
     graph  = _get_graph()
     config = _thread_config(session_id)
 
@@ -227,19 +160,20 @@ async def user_input(session_id: int, req: UserInputRequest):
         logger.error(f"user_input 처리 실패 (session={session_id}): {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-    # 유효성 결과는 /stream에서 warning 이벤트로 전달됨
     return {"valid": True, "warning": None}
 
 
-# ── 사용자 선택 ──────────────────────────────────────────────────────────────
+# ── choice: 사용자 선택 ───────────────────────────────────────────────────────
 
-@debate_router.post("/sessions/{session_id}/action")
-async def user_action(session_id: int, req: UserActionRequest):
+async def _cmd_choice(session_id: int, req: DebateCommand):
     """
     user_choice interrupt 재개용.
     user_action(next/extra/question)을 state에 주입.
     실제 AI 응답 스트리밍은 이후 GET /stream 호출 시 진행.
     """
+    if req.user_action is None:
+        raise HTTPException(status_code=400, detail="choice에는 user_action이 필요합니다.")
+
     graph  = _get_graph()
     config = _thread_config(session_id)
 
@@ -257,43 +191,17 @@ async def user_action(session_id: int, req: UserActionRequest):
     return {"ok": True}
 
 
-# ── 현재 상태 조회 ───────────────────────────────────────────────────────────
+# ── question: AI vs AI 질문 처리 (그래프 우회) ───────────────────────────────
 
-@debate_router.get("/sessions/{session_id}/state")
-async def get_session_state(session_id: int):
-    """현재 LangGraph 상태 + 메시지 이력 반환"""
-    graph  = _get_graph()
-    config = _thread_config(session_id)
-
-    try:
-        snapshot = await graph.aget_state(config)
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=f"세션을 찾을 수 없습니다: {e}")
-
-    if not snapshot or not snapshot.values:
-        raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다.")
-
-    state = snapshot.values
-    return {
-        "debate_session_id": state.get("debate_id"),
-        "mode":              state.get("mode"),
-        "current_stage":     state.get("current_stage"),
-        "current_round":     state.get("current_round"),
-        "current_speaker":   state.get("current_speaker"),
-        "next_node":         list(snapshot.next) if snapshot.next else [],
-        "messages":          state.get("messages", []),
-    }
-
-
-# ── AI vs AI 질문 처리 (그래프 우회) ────────────────────────────────────────
-
-@debate_router.post("/sessions/{session_id}/question")
-async def ask_question(session_id: int, req: QuestionRequest):
+async def _cmd_question(session_id: int, req: DebateCommand):
     """
     AI vs AI 모드에서 사용자 질문을 직접 처리.
     LangGraph interrupt를 우회하여 대상 AI 에이전트에게 직접 질문하고 답변 반환.
     결과 메시지는 LangGraph state에 추가.
     """
+    if req.user_input is None or req.question_target is None:
+        raise HTTPException(status_code=400, detail="question에는 user_input과 question_target이 필요합니다.")
+
     from main import _state
     from agents.debate.tools import ConAgent, ProAgent, UserFilterTools
     from agents.debate.state import DebateMessage
@@ -372,3 +280,124 @@ async def ask_question(session_id: int, req: QuestionRequest):
         "content":     speech,
         "sources":     sources,
     }
+
+
+# ── SSE 스트리밍 ─────────────────────────────────────────────────────────────
+
+@debate_router.get("/sessions/{session_id}/stream")
+async def stream_session(session_id: int):
+    """
+    LangGraph를 재개하여 다음 interrupt 지점까지 실행하고 각 노드 출력을 SSE로 전송.
+
+    SSE 이벤트 타입:
+      state            - (첫 이벤트) 현재 세션 state 스냅샷 — 구 GET /state 대체
+      generation_start - AI 생성 구간 시작 시각
+      message          - AI 발언 완료 (content, participant, msg_type, sources)
+      summary          - 토론 요약 (data)
+      round_update     - 라운드 변경 (stage, round)
+      warning          - 사용자 입력 경고
+      waiting          - interrupt 발생, 사용자 입력/선택 대기
+      error            - 오류
+    """
+    graph  = _get_graph()
+    config = _thread_config(session_id)
+
+    async def event_generator():
+        # ── 첫 이벤트: 현재 state 스냅샷 전송 (구 GET /state 대체) ──────────
+        # 새로고침/재접속 시 클라이언트가 SSE 한 번으로 현재 상태를 복원 가능.
+        try:
+            init_snapshot = await graph.aget_state(config)
+            if init_snapshot and init_snapshot.values:
+                s = init_snapshot.values
+                yield _make_sse("state", {
+                    "debate_session_id": s.get("debate_id"),
+                    "mode":              s.get("mode"),
+                    "current_stage":     s.get("current_stage"),
+                    "current_round":     s.get("current_round"),
+                    "current_speaker":   s.get("current_speaker"),
+                    "next_node":         list(init_snapshot.next) if init_snapshot.next else [],
+                    "messages":          s.get("messages", []),
+                })
+        except Exception as e:
+            logger.warning(f"초기 state 전송 실패 (session={session_id}): {e}")
+
+        # 스트리밍 시작 직전에 generation_start 이벤트 전송
+        # 클라이언트는 이 시점부터 실제 AI 생성 구간을 측정 가능
+        import time as _time
+        yield _make_sse("generation_start", {"timestamp_ms": round(_time.time() * 1000)})
+
+        try:
+            async for chunk in graph.astream(None, config=config, stream_mode="updates"):
+                for node_name, node_output in chunk.items():
+                    if not isinstance(node_output, dict):
+                        continue
+
+                    # 새 메시지 이벤트
+                    new_messages = node_output.get("messages", [])
+                    for msg in new_messages:
+                        if msg.get("msg_type") == "summary":
+                            # summary는 content가 JSON 문자열
+                            try:
+                                summary_data = json.loads(msg["content"])
+                            except Exception:
+                                summary_data = {"raw": msg["content"]}
+                            yield _make_sse("summary", {"data": summary_data})
+                        else:
+                            yield _make_sse("message", {
+                                "participant":    msg.get("participant", ""),
+                                "msg_type":       msg.get("msg_type", ""),
+                                "content":        msg.get("content", ""),
+                                "sources":        msg.get("sources", []),
+                                "response_time_ms": node_output.get("last_speech_time_ms", 0),
+                            })
+
+                    # 라운드 변경 이벤트
+                    stage = node_output.get("current_stage")
+                    if stage:
+                        yield _make_sse("round_update", {
+                            "stage": stage,
+                            "round": _stage_to_round(stage),
+                        })
+
+                    # 사용자 입력 경고
+                    warning = node_output.get("user_input_warning")
+                    if warning:
+                        yield _make_sse("warning", {"message": warning})
+
+        except Exception as e:
+            logger.error(f"스트리밍 오류 (session={session_id}): {e}")
+            yield _make_sse("error", {"message": str(e)})
+            return
+
+        # 스트림 종료: interrupt 또는 완료
+        try:
+            snapshot = await graph.aget_state(config)
+            if snapshot and snapshot.next:
+                # interrupt 발생 — 사용자 입력/선택 대기
+                next_node = snapshot.next[0] if snapshot.next else ""
+                wait_type = "user_turn" if next_node == "user_turn" else "user_choice"
+                current_state = snapshot.values or {}
+                stage = current_state.get("current_stage", "")
+                if stage == "pro_round":
+                    extra_used = current_state.get("pro_extra_count", 0)
+                elif stage == "con_round":
+                    extra_used = current_state.get("con_extra_count", 0)
+                else:
+                    extra_used = 0
+                yield _make_sse("waiting", {
+                    "wait_type":       wait_type,
+                    "current_stage":   stage,
+                    "current_round":   current_state.get("current_round", 1),
+                    "extra_available": extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
+                })
+        except Exception as e:
+            logger.warning(f"상태 조회 실패: {e}")
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control":     "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
