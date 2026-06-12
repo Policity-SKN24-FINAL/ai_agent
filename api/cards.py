@@ -123,6 +123,7 @@ async def generate_policy_card(
         card_type = "POLICY",
         qdrant_id = str(result.get("card_id")),
         title     = result.get("title", ""),
+        intro     = result.get("intro", ""),
         tabs      = result.get("tabs", {}),
     )
 
