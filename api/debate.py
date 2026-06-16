@@ -385,10 +385,11 @@ async def stream_session(session_id: int):
                 else:
                     extra_used = 0
                 yield _make_sse("waiting", {
-                    "wait_type":       wait_type,
-                    "current_stage":   stage,
-                    "current_round":   current_state.get("current_round", 1),
-                    "extra_available": extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
+                    "wait_type":        wait_type,
+                    "current_stage":    stage,
+                    "current_round":    current_state.get("current_round", 1),
+                    "extra_available":  extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
+                    "extra_remaining":  max(0, 2 - extra_used),
                 })
         except Exception as e:
             logger.warning(f"상태 조회 실패: {e}")
