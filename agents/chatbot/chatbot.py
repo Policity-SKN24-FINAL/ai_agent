@@ -476,7 +476,7 @@ async def generate_answer_tool(
         "Answer STRICTLY using only the card context and policy documents provided. "
         "If context is insufficient, respond: "
         "'죄송합니다. 해당 질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해주시거나, 관련 카드를 확인해 주세요.' "
-        "Be factual, balanced, and concise. Respond in the same language as the user. "
+        "Be factual, balanced, and concise. Always respond in Korean. "
         "Limit to 1,500 characters. "
         "When referencing a policy or bill, include its source as [출처](url). "
         "If no URL, omit the link."
@@ -519,7 +519,7 @@ async def _summarise_history(
                 "role":    "system",
                 "content": (
                     "You are a conversation summariser. "
-                    "Produce a concise factual summary (3-6 sentences). "
+                    "Produce a concise factual summary (3-6 sentences) in Korean. "
                     "Preserve: topics discussed, card IDs mentioned, decisions made, user intent. "
                     "Plain text only — no headers, no bullets."
                 ),
@@ -545,6 +545,34 @@ async def _compress_history(
 
     summary_msg = {"role": "system", "content": f"[Conversation summary so far]: {new_summary}"}
     return [summary_msg] + recent_turns, new_summary, True
+
+
+async def _generate_recommend_message(user_query: str) -> str:
+    """Generate a short, friendly intro message for card recommendations."""
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a friendly political information assistant. "
+                        "Given the user's message, write ONE short sentence (15-30 characters) "
+                        "in Korean that naturally introduces card recommendations. "
+                        "Examples: '이런 카드는 어떤가요?', '관련 카드를 찾아봤어요!', '이 카드들이 도움이 될 것 같아요.' "
+                        "Always respond in Korean only. Vary the phrasing based on context. "
+                        "Reply with ONLY the sentence, no quotes."
+                    ),
+                },
+                {"role": "user", "content": user_query},
+            ],
+            temperature=0.7,
+            max_tokens=50,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as exc:
+        logger.warning("Failed to generate recommend message: %s", exc)
+        return "이런 카드는 어떤가요?"
 
 
 async def _classify_user_intent(
@@ -573,7 +601,8 @@ Respond ONLY with valid JSON (no markdown fences):
   "reason": "<one sentence explaining classification>"
 }
 
-If intent is daily_life, reply must not exceed 1,500 characters."""
+If intent is daily_life, reply must not exceed 1,500 characters.
+Always write the "reply" field in Korean."""
 
     response = await openai_client.chat.completions.create(
         model=OPENAI_MODEL,
@@ -694,6 +723,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         "routing":                       intent,
         "intent_reason":                 classification["reason"],
         "answer":                        None,
+        "message":                       None,
         "recommendations":               None,
         "extra_context":                 None,
         "chat_history":                  chat_history,
@@ -710,10 +740,12 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         if updated_count >= 3:
             rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3, qdrant_client=qdrant_client)
             recommended_ids = [r["card_id"] for r in rec_result["recommendations"]]
+            rec_message     = await _generate_recommend_message(user_query)
             result.update({
                 "routing":                       "recommend",
                 "daily_life_conversation_count": 0,
                 "recommendations":               recommended_ids,
+                "message":                       rec_message,
             })
         else:
             result.update({
@@ -726,10 +758,12 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     elif intent == "recommend":
         rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3, qdrant_client=qdrant_client)
         recommended_ids = [r["card_id"] for r in rec_result["recommendations"]]
+        rec_message     = await _generate_recommend_message(user_query)
         result.update({
             "routing":                       "recommend",
             "recommendations":               recommended_ids,
             "daily_life_conversation_count": 0,
+            "message":                       rec_message,
         })
 
     else:  # card_inquiry

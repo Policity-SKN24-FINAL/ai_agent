@@ -62,6 +62,7 @@ class ChatResponse(BaseModel):
     intent_reason: Optional[str] = None
 
     answer:          Optional[str]       = None
+    message:         Optional[str]       = None
     recommendations: Optional[List[str]] = None
     extra_context:   Optional[str]       = None
 
