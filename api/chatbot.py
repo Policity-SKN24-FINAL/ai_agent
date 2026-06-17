@@ -8,7 +8,7 @@ POST /chat/recommendations  — 첫 채팅 카드 추천
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -34,10 +34,10 @@ def _get_qdrant_client():
 # ── 스키마 ───────────────────────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
-    user_id:   str
+    user_id:   Union[str, int]
     user_query: str
 
-    card_id:         Optional[str] = None
+    card_id:         Optional[Union[str, int]] = None
     chat_session_id: Optional[str] = None
 
     chat_history: Optional[List[Dict[str, Any]]] = Field(
@@ -56,7 +56,7 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     chat_session_id: str
-    card_id:         Optional[str] = None
+    card_id:         Optional[Union[str, int]] = None
 
     routing:       str
     intent_reason: Optional[str] = None

@@ -620,6 +620,8 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     user_id    = payload["user_id"]
     user_query = payload["user_query"]
     card_id    = payload.get("card_id")
+    if card_id is not None:
+        card_id = str(card_id)
 
     logger.info("━━━ [handle_chat_request] START | user_id=%s | card_id=%s | query='%s'",
                 user_id, card_id, user_query[:60])
