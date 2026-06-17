@@ -378,12 +378,30 @@ async def stream_session(session_id: int):
                 wait_type = "user_turn" if next_node == "user_turn" else "user_choice"
                 current_state = snapshot.values or {}
                 stage = current_state.get("current_stage", "")
-                if stage == "pro_round":
+
+                # _advance_state가 마지막 발언 후 current_stage를 "user_choice"로
+                # 덮어쓰기 때문에, 인터럽트 시점의 stage는 항상 "user_choice".
+                # 실제 라운드를 추론: "argument" 타입 메시지는 항상 그 라운드의
+                # 공격측이 처음 발언 (pro_round→pro_agent, con_round→con_agent).
+                inferred_stage = stage
+                if stage == "user_choice":
+                    messages = current_state.get("messages", [])
+                    for msg in reversed(messages):
+                        if msg.get("msg_type") == "argument":
+                            p = msg.get("participant", "")
+                            if p in ("pro", "pro_agent"):
+                                inferred_stage = "pro_round"
+                            elif p in ("con", "con_agent"):
+                                inferred_stage = "con_round"
+                            break
+
+                if inferred_stage == "pro_round":
                     extra_used = current_state.get("pro_extra_count", 0)
-                elif stage == "con_round":
+                elif inferred_stage == "con_round":
                     extra_used = current_state.get("con_extra_count", 0)
                 else:
                     extra_used = 0
+
                 yield _make_sse("waiting", {
                     "wait_type":       wait_type,
                     "current_stage":   stage,
