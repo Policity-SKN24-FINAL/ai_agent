@@ -561,7 +561,7 @@ async def _generate_recommend_message(user_query: str) -> str:
                         "You are a friendly political information assistant. "
                         "Given the user's message, write ONE short sentence (15-30 characters) "
                         "in Korean that naturally introduces card recommendations. "
-                        "Examples: '이런 카드는 어떤가요?', '관련 카드를 찾아봤어요!', '이 카드들이 도움이 될 것 같아요.' "
+                        "Examples: '이런 카드는 어떤가요?', '추천할 만한 카드를 찾아봤어요!', '이 카드들이 도움이 될 것 같아요.' "
                         "Always respond in Korean only. Vary the phrasing based on context. "
                         "Reply with ONLY the sentence, no quotes."
                     ),
