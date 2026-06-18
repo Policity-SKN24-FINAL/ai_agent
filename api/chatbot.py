@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from agents.chatbot.chatbot import (
     ChatBlockedError,
+    _generate_recommend_message,
     handle_chat_request,
     new_chat_card_recommendations,
 )
@@ -90,6 +91,7 @@ class CardHit(BaseModel):
 
 class RecommendationResponse(BaseModel):
     user_id: int
+    message: Optional[str] = None
     results: List[CardHit]
     total:   int
 
@@ -140,7 +142,8 @@ async def recommend_cards(body: RecommendationRequest):
             )
             for point in raw["results"]
         ]
-        return RecommendationResponse(user_id=body.user_id, results=hits, total=len(hits))
+        message = await _generate_recommend_message(body.last_20_msgs or ", ".join(body.target_categories))
+        return RecommendationResponse(user_id=body.user_id, message=message, results=hits, total=len(hits))
     except Exception as e:
         logger.exception("카드 추천 오류")
         raise HTTPException(status_code=500, detail=str(e))
