@@ -439,7 +439,7 @@ async def _search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=Non
             limit=top_k,
             with_payload=True,
         )
-        url_keys = {"url", "link", "source", "href", "출처"}
+        url_keys = {"url", "link", "source", "href", "출처", "source_url"}
         lines    = []
         for i, h in enumerate(hits, 1):
             payload    = h.payload or {}
@@ -448,12 +448,13 @@ async def _search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=Non
                 for k, v in payload.items()
                 if isinstance(v, str) and v.strip() and k.lower() not in url_keys
             ]
-            url_part = next(
-                (f"url: {payload[k]}" for k in url_keys if k in payload and payload[k]), ""
+            source_url = next(
+                (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
+                 if k in payload and payload[k]), ""
             )
             line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
-            if url_part:
-                line += f" | {url_part}"
+            if source_url:
+                line += f" | source_url: {source_url}"
             lines.append(line)
         return "\n".join(lines)
     except Exception:
@@ -478,8 +479,9 @@ async def generate_answer_tool(
         "'죄송합니다. 해당 질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해주시거나, 관련 카드를 확인해 주세요.' "
         "Be factual, balanced, and concise. Always respond in Korean. "
         "Limit to 1,500 characters. "
-        "When referencing a policy or bill, include its source as [출처](url). "
-        "If no URL, omit the link."
+        "When referencing information from policy documents, include its source as [출처](source_url) "
+        "using the source_url field provided in the document context. "
+        "If no source_url is available, omit the link."
     )
     context_block = f"Card context:\n{context}"
     if extra_context:
