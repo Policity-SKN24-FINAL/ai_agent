@@ -53,6 +53,10 @@ class ChatRequest(BaseModel):
         default=0,
         description="Running casual-turn counter; persisted by Django.",
     )
+    foul_count: int = Field(
+        default=0,
+        description="Cumulative profanity/bias violation counter; persisted by Django.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -74,6 +78,7 @@ class ChatResponse(BaseModel):
     history_was_compressed: bool
     model:                  str
     prompt_tokens:          int
+    foul_count:             int
 
 
 class RecommendationRequest(BaseModel):
@@ -113,9 +118,12 @@ async def send_message(body: ChatRequest):
     """
     try:
         result = await handle_chat_request(body.model_dump(), qdrant_client=_get_qdrant_client())
+        result["foul_count"] = body.foul_count
         return result
     except ChatBlockedError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
+        detail = dict(e.detail)
+        detail["foul_count"] = body.foul_count + 1
+        raise HTTPException(status_code=e.status_code, detail=detail)
     except Exception as e:
         logger.exception("챗봇 응답 오류")
         raise HTTPException(status_code=500, detail=str(e))
