@@ -8,13 +8,14 @@ POST /chat/recommendations  — 첫 채팅 카드 추천
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from agents.chatbot.chatbot import (
     ChatBlockedError,
+    _generate_recommend_message,
     handle_chat_request,
     new_chat_card_recommendations,
 )
@@ -34,10 +35,10 @@ def _get_qdrant_client():
 # ── 스키마 ───────────────────────────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
-    user_id:   str
+    user_id:   Union[str, int]
     user_query: str
 
-    card_id:         Optional[str] = None
+    card_id:         Optional[Union[str, int]] = None
     chat_session_id: Optional[str] = None
 
     chat_history: Optional[List[Dict[str, Any]]] = Field(
@@ -52,16 +53,21 @@ class ChatRequest(BaseModel):
         default=0,
         description="Running casual-turn counter; persisted by Django.",
     )
+    foul_count: int = Field(
+        default=0,
+        description="Cumulative profanity/bias violation counter; persisted by Django.",
+    )
 
 
 class ChatResponse(BaseModel):
     chat_session_id: str
-    card_id:         Optional[str] = None
+    card_id:         Optional[Union[str, int]] = None
 
     routing:       str
     intent_reason: Optional[str] = None
 
     answer:          Optional[str]       = None
+    message:         Optional[str]       = None
     recommendations: Optional[List[str]] = None
     extra_context:   Optional[str]       = None
 
@@ -72,6 +78,7 @@ class ChatResponse(BaseModel):
     history_was_compressed: bool
     model:                  str
     prompt_tokens:          int
+    foul_count:             int
 
 
 class RecommendationRequest(BaseModel):
@@ -89,6 +96,7 @@ class CardHit(BaseModel):
 
 class RecommendationResponse(BaseModel):
     user_id: int
+    message: Optional[str] = None
     results: List[CardHit]
     total:   int
 
@@ -110,9 +118,12 @@ async def send_message(body: ChatRequest):
     """
     try:
         result = await handle_chat_request(body.model_dump(), qdrant_client=_get_qdrant_client())
+        result["foul_count"] = body.foul_count
         return result
     except ChatBlockedError as e:
-        raise HTTPException(status_code=e.status_code, detail=e.detail)
+        detail = dict(e.detail)
+        detail["foul_count"] = body.foul_count + 1
+        raise HTTPException(status_code=e.status_code, detail=detail)
     except Exception as e:
         logger.exception("챗봇 응답 오류")
         raise HTTPException(status_code=500, detail=str(e))
@@ -139,7 +150,8 @@ async def recommend_cards(body: RecommendationRequest):
             )
             for point in raw["results"]
         ]
-        return RecommendationResponse(user_id=body.user_id, results=hits, total=len(hits))
+        message = await _generate_recommend_message(body.last_20_msgs or ", ".join(body.target_categories))
+        return RecommendationResponse(user_id=body.user_id, message=message, results=hits, total=len(hits))
     except Exception as e:
         logger.exception("카드 추천 오류")
         raise HTTPException(status_code=500, detail=str(e))
