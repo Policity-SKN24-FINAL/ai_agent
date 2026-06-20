@@ -84,6 +84,7 @@ class ChatResponse(BaseModel):
 
 
 class RecommendationRequest(BaseModel):
+    user_id: int
     user_profile_text: str
     seen_card_ids: list[int] = []
     top_k: int = 5

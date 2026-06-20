@@ -24,8 +24,8 @@ openai_client = AsyncOpenAI()
 async def generate_answer_tool(
     user_query: str,
     context: str,
-    extra_context: Optional[str],
-    chat_history: Optional[List[Dict]],
+    extra_context: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
 ) -> Dict:
     system_content = (
         "You are a helpful political information assistant. "
@@ -230,8 +230,10 @@ async def classify_user_intent(
         temperature=0, # Keep at 0 to ensure deterministic routing behavior
     )
 
+    prompt_tokens = response.usage.prompt_tokens if response.usage else 0
+
     try:
-        parsed = json.loads(response)
+        parsed = json.loads(response.choices[0].message.content)
     except json.JSONDecodeError:
         parsed = {"intent": "card_inquiry", "reply": "", "reason": "Could not parse LLM response."}
 
@@ -239,7 +241,7 @@ async def classify_user_intent(
         "intent":        parsed.get("intent", "card_inquiry"),
         "reply":         parsed.get("reply", ""),
         "reason":        parsed.get("reason", ""),
-        "prompt_tokens": parsed.get("tokens", ""),
+        "prompt_tokens": prompt_tokens,
     }
 
 """

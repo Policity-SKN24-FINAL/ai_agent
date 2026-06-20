@@ -101,7 +101,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
     chat_history                  = payload.get("chat_history") or []
     chat_summary                  = payload.get("chat_summary") or ""
-    recent_msg_ids                  = payload.get("recent_msg_ids") or ""
+    recent_msg_ids                  = payload.get("recent_msg_ids") or []
     
     # ── Compress history ──────────────────────────────────────────────────────
     request_summary    = payload.get("request_summary") 
@@ -206,7 +206,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         recommended_ids = [r["card_id"] for r in recommendations]
         hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
 
-        rec_message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
 
         result.update({
             "routing":                       "recommend",
@@ -229,7 +229,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         recommended_ids = [r["card_id"] for r in recommendations]
         hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
 
-        rec_message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
 
         result.update({
             "routing":                       "recommend",
