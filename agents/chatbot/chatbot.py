@@ -101,7 +101,8 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
     chat_history                  = payload.get("chat_history") or []
     chat_summary                  = payload.get("chat_summary") or ""
-
+    recent_msg_ids                  = payload.get("recent_msg_ids") or ""
+    
     # ── Compress history ──────────────────────────────────────────────────────
     request_summary    = payload.get("request_summary") 
     new_summary = ""
@@ -123,7 +124,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     
     classification = await classify_user_intent(
         user_query=user_query,
-        chat_summary=payload["chat_summary"],
+        # chat_summary=payload["chat_summary"],
         user_profile_text=payload["user_profile_text"],
         seen_card_ids=payload["seen_card_ids"],
         chat_session_id=payload["chat_session_id"],
@@ -158,24 +159,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     # "intent": "<daily_life|card_inquiry|recommend_based_on_user_profile|recommend_based_on_user_query>",
 
     if intent == "daily_life":
-        updated_count = daily_life_conversation_count + 1
-        if updated_count >= 3:
-            rec_result      = recommend_cards_tool(user_query=user_query, exclude_card_id=card_id, top_k=3, qdrant_client=qdrant_client)
-            recommended_ids = [r["card_id"] for r in rec_result["recommendations"]]
-            rec_message     = await generate_recommend_message(user_query)
-            result.update({
-                "routing":                       "recommend",
-                "daily_life_conversation_count": 0,
-                "recommendations":               recommended_ids,
-                "message":                       rec_message,
-            })
-        else:
-            result.update({
-                "routing":                       "daily_life",
-                "daily_life_conversation_count": updated_count,
-                "answer":                        classification["reply"],
-            })
-        daily_life_conversation_count = result["daily_life_conversation_count"]
+        result.update({
+            "routing":                       "daily_life",
+            "answer":                        classification["reply"],
+        })
 
     elif intent == "card_inquiry":
         # todo: RAG
@@ -212,7 +199,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             user_profile_text=user_profile_text,
             # seen_card_ids=payload["seen_card_ids"],
             top_k=5,
-            qdrant_client=_get_qdrant_client(),
+            qdrant_client=qdrant_client,
         )
 
         recommendations = rec_result["recommendations"]
@@ -235,7 +222,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             user_profile_text=user_profile_text,
             # seen_card_ids=payload["seen_card_ids"],
             top_k=5,
-            qdrant_client=_get_qdrant_client(),
+            qdrant_client=qdrant_client
         )
 
         recommendations = rec_result["recommendations"]

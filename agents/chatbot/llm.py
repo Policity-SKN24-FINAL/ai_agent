@@ -25,7 +25,7 @@ async def generate_answer_tool(
     user_query: str,
     context: str,
     extra_context: Optional[str],
-    chat_history: List[Dict],
+    chat_history: Optional[List[Dict]],
 ) -> Dict:
     system_content = (
         "You are a helpful political information assistant. "
@@ -210,28 +210,28 @@ async def classify_user_intent(
     if not formatted_history:
         formatted_history = "No previous messages."
 
-        # Construct the user message payload
-        user_payload = f"""Card Context:
-        {card_context}
+    # Construct the user message payload
+    user_payload = f"""Card Context:
+    {card_context}
 
-        Last 2 User Messages:
-        {formatted_history}
+    Last 2 User Messages:
+    {formatted_history}
 
-        Current User Message:
-        {user_query}"""
+    Current User Message:
+    {user_query}"""
 
-        # Execute the API call
-        response = await openai_client.chat.completions.create(
-            model=OPENAI_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_payload},
-            ],
-            temperature=0, # Keep at 0 to ensure deterministic routing behavior
-        )
+    # Execute the API call
+    response = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": user_payload},
+        ],
+        temperature=0, # Keep at 0 to ensure deterministic routing behavior
+    )
 
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(response)
     except json.JSONDecodeError:
         parsed = {"intent": "card_inquiry", "reply": "", "reason": "Could not parse LLM response."}
 
@@ -239,7 +239,7 @@ async def classify_user_intent(
         "intent":        parsed.get("intent", "card_inquiry"),
         "reply":         parsed.get("reply", ""),
         "reason":        parsed.get("reason", ""),
-        "prompt_tokens": tokens,
+        "prompt_tokens": parsed.get("tokens", ""),
     }
 
 """
