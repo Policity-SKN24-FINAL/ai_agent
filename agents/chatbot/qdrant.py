@@ -9,7 +9,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from qdrant_client import models
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)

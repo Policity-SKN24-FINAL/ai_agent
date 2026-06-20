@@ -43,7 +43,7 @@ async def generate_answer_tool(
         context_block += f"\n\nRelated policy documents:\n{extra_context}"
 
     valid_history = [
-        m for m in chat_history
+        m for m in (chat_history or [])
         if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") and "content" in m
     ]
     messages  = [{"role": "system", "content": system_content}]

@@ -177,7 +177,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             total_tokens += generation["prompt_tokens"]
             candidate     = generation["answer"]
 
-            bias_result = check_ai_bias(candidate, classifier)
+            bias_result = check_ai_bias(candidate, _sync_openai_client)
             if not bias_result.get("is_biased", False):
                 answer = candidate
                 break
