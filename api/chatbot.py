@@ -8,9 +8,10 @@ POST /chat/recommendations  — 첫 채팅 카드 추천
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agents.chatbot.chatbot import (
@@ -18,6 +19,7 @@ from agents.chatbot.chatbot import (
     # _generate_recommend_message,
     generate_recommend_message,
     handle_chat_request,
+    handle_chat_request_stream,
     new_chat_card_recommendations,
 )
 
@@ -65,22 +67,33 @@ class ChatRequest(BaseModel):
     seen_card_ids:     Optional[List[int]] = Field(default=None, description="Card IDs the user has already seen.")
 
 
-class ChatResponse(BaseModel):
+class _ChatResponseBase(BaseModel):
     chat_session_id: str
     card_id:         Optional[Union[str, int]] = None
-
-    routing:       str
-    intent_reason: Optional[str] = None
-
-    answer:          Optional[str]       = None
-    message:         Optional[str]       = None
-    recommendations: Optional[List[str]] = None
+    intent_reason:   Optional[str]             = None
+    recent_msg_ids:  List[int]
+    new_summary:     str
+    prompt_tokens:   int
+    foul_count:      int
 
 
-    recent_msg_ids: List[int]   
-    new_summary: str
-    prompt_tokens:          int
-    foul_count:             int
+class ConversationalChatResponse(_ChatResponseBase):
+    """Returned for daily_life, card_inquiry, and recommend_reason intents."""
+    routing: Literal["daily_life", "card_inquiry", "recommend_reason"]
+    answer:  str
+
+
+class RecommendChatResponse(_ChatResponseBase):
+    """Returned for recommend intent (profile- or query-based)."""
+    routing:         Literal["recommend"]
+    message:         str
+    recommendations: List[str]
+
+
+ChatResponse = Annotated[
+    Union[ConversationalChatResponse, RecommendChatResponse],
+    Field(discriminator="routing"),
+]
 
 
 class RecommendationRequest(BaseModel):
@@ -107,8 +120,8 @@ class RecommendationResponse(BaseModel):
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
 
 @router.post(
-    "/message", 
-    response_model=Union[ChatResponse, RecommendationResponse], 
+    "/message",
+    response_model=ChatResponse,
     summary="챗봇 메시지 전송"
 )
 async def send_message(body: ChatRequest):
@@ -127,6 +140,37 @@ async def send_message(body: ChatRequest):
     except Exception as e:
         logger.exception("챗봇 응답 오류")
         raise HTTPException(status_code=500, detail=str(e))
+
+########################################################################
+@router.post("/message/stream", summary="챗봇 메시지 전송 (스트리밍)")
+async def send_message_stream(body: ChatRequest):
+    """
+    SSE streaming variant of /chat/message.
+
+    Each event is `data: <JSON>\\n\\n` with one of:
+      - {"type": "meta", "routing": ..., "chat_session_id": ..., ...}
+      - {"type": "chunk", "text": "..."}
+      - {"type": "recommend", "routing": "recommend", "recommendations": [...], "message": "..."}
+      - {"type": "done", "new_summary": ..., "prompt_tokens": ..., "foul_count": ...}
+    """
+    async def _generate():
+        try:
+            async for chunk in handle_chat_request_stream(
+                body.model_dump(), qdrant_client=_get_qdrant_client()
+            ):
+                yield chunk
+        except ChatBlockedError as e:
+            import json
+            detail = dict(e.detail)
+            detail["foul_count"] = body.foul_count + 1
+            yield f"data: {json.dumps({'type': 'error', **detail}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            import json
+            logger.exception("챗봇 스트리밍 오류")
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_generate(), media_type="text/event-stream")
+
 
 ########################################################################
 @router.post("/recommendations", response_model=RecommendationResponse, summary="첫 채팅 카드 추천")
@@ -172,8 +216,14 @@ async def recommend_cards(body: RecommendationRequest):
         hits_titles_combined = ", ".join(hit.title for hit in hits if hit.title)
         logger.info("[recommendations] Card titles: '%s'", hits_titles_combined)
 
+        # #7: pass content snippets so the LLM can write a more specific intro message
+        card_summaries = [
+            {"title": hit.title or "", "content": (hit.payload or {}).get("content", "") if hit.payload else ""}
+            for hit in hits
+        ]
+
         logger.info("[recommendations] Generating recommendation message...")
-        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined, card_summaries)
         logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
 
         logger.info("[recommendations] DONE | user_id=%s | total=%d", body.user_id, len(hits))

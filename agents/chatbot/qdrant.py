@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import models
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
@@ -14,110 +14,52 @@ from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
-EMBED_MODEL     = os.getenv("EMBED_MODEL", "jhgan/ko-sroberta-multitask")
-TOP_K_RAG       = 5
-TOP_K_RECOMMEND = 3
+EMBED_MODEL      = os.getenv("EMBED_MODEL", "jhgan/ko-sroberta-multitask")
+RERANK_MODEL     = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
+SCORE_THRESHOLD  = float(os.getenv("SEARCH_SCORE_THRESHOLD", "0.6"))
+TOP_K_RAG        = 5
+TOP_K_RECOMMEND  = 3
+
+# Fields to include in the card context sent to the LLM (#8)
+_CARD_CONTEXT_FIELDS = {"title", "content", "card_type"}
 
 logger.info("Loading embedding model: %s", EMBED_MODEL)
 _model = SentenceTransformer(EMBED_MODEL)
 logger.info("Embedding model loaded")
+
+_reranker = None
+
+
+def _get_reranker():
+    """Lazy-load the cross-encoder reranker (#9)."""
+    global _reranker
+    if _reranker is None:
+        try:
+            from sentence_transformers import CrossEncoder
+            logger.info("Loading reranker model: %s", RERANK_MODEL)
+            _reranker = CrossEncoder(RERANK_MODEL)
+            logger.info("Reranker model loaded")
+        except Exception as e:
+            logger.warning("Reranker model failed to load (%s) — reranking disabled.", e)
+            _reranker = False  # sentinel: do not retry
+    return _reranker if _reranker is not False else None
 
 
 def embed(text: str) -> List[float]:
     return _model.encode(text).tolist()
 
 
-def new_chat_card_recommendations(
-    user_profile_text: str,
-    seen_card_ids: Optional[list[int]] = None,
-    qdrant_client: Optional[Any] = None,
-    top_k: int = 3,
-) -> Dict[str, Any]:
-    query_vector = embed(user_profile_text)
-
-    hits = qdrant_client.search(
-        collection_name="policity_cards",
-        query_vector=query_vector,
-        query_filter=Filter(
-            must_not=[
-                FieldCondition(
-                    key="card_id",
-                    match=MatchAny(any=seen_card_ids or [])
-                )
-            ]
-        ),
-        limit=top_k,
-        with_payload=True,
-    )
-
-    return {
-        "recommendations": [
-            {
-                "card_id": str(h.payload.get("card_id", h.id)),
-                "title": h.payload.get("title"),  # add this if you need titles downstream
-                "score": h.score,
-            }
-            for h in hits
-        ]
-    }
-
-
-    # if last_20_msgs:
-    #     query_vector   = embed(last_20_msgs)
-    #     search_results = qdrant_client.search(
-    #         collection_name="policity_cards",
-    #         query_vector=query_vector,
-    #         query_filter=models.Filter(should=category_conditions),
-    #         limit=top_k,
-    #         with_payload=True,
-    #     )
-    # else:
-    #     search_results = qdrant_client.scroll(
-    #         collection_name="policity_cards",
-    #         scroll_filter=models.Filter(should=category_conditions),
-    #         limit=top_k,
-    #         with_payload=True,
-    #     )[0]
-
-    # return card_ids
-
-
-def recommend_cards_tool(
-    #todo: maybe add target_categories
-    user_query: str,
-    exclude_card_id: Optional[str],
-    top_k: int = 3,
-    qdrant_client=None,
-) -> Dict:
-    """Semantic search over the policity_cards collection, excluding the current card."""
-    logger.info("[recommend_cards_tool] query='%s' | exclude=%s | top_k=%d",
-                user_query[:60], exclude_card_id, top_k)
-    query_vec = embed(user_query)
-
-    must_not = []
-    if exclude_card_id:
-        must_not.append(FieldCondition(key="card_id", match=MatchValue(value=exclude_card_id)))
-
-    hits = qdrant_client.search(
-        collection_name="policity_cards",
-        query_vector=query_vec,
-        query_filter=Filter(must_not=must_not) if must_not else None,
-        limit=top_k,
-        with_payload=True,
-    )
-    return {
-        "recommendations": [
-            {"card_id": str(h.payload.get("card_id", h.id)), "score": h.score}
-            for h in hits
-        ]
-    }
-
+# ── Card context builder (#8: whitelist meaningful fields only) ───────────────
 
 def _build_card_context(payload: Dict) -> str:
     return "\n".join(
-        f"{k}: {v}" for k, v in payload.items() if isinstance(v, str) and v.strip()
+        f"{k}: {v}"
+        for k, v in payload.items()
+        if k in _CARD_CONTEXT_FIELDS and isinstance(v, str) and v.strip()
     )
 
+
+# ── Card fetch ────────────────────────────────────────────────────────────────
 
 def fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdrant_client=None) -> Dict:
     logger.info("[fetch_card_by_id] card_id='%s' collection='%s'", card_id, collection_name)
@@ -132,77 +74,220 @@ def fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdra
     return points[0].payload if points else {}
 
 
-async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None) -> str:
-    query_vec = embed(user_query)
-    try:
-        hits = qdrant_client.search(
-            collection_name="policity_docs",
-            query_vector=query_vec,
-            limit=top_k,
+# ── Recommendations ───────────────────────────────────────────────────────────
+
+def new_chat_card_recommendations(
+    user_profile_text: str,
+    seen_card_ids: Optional[list[int]] = None,
+    qdrant_client: Optional[Any] = None,
+    top_k: int = 3,
+) -> Dict[str, Any]:
+    query_vector = embed(user_profile_text)
+
+    # Fetch extra candidates so reranker has room to work (#9)
+    candidates_k = top_k * 2
+
+    hits = qdrant_client.search(
+        collection_name="policity_cards",
+        query_vector=query_vector,
+        query_filter=Filter(
+            must_not=[
+                FieldCondition(
+                    key="card_id",
+                    match=MatchAny(any=seen_card_ids or [])
+                )
+            ]
+        ),
+        limit=candidates_k,
+        with_payload=True,
+    )
+
+    # Rerank candidates using cross-encoder (#9)
+    reranker = _get_reranker()
+    if reranker and hits:
+        pairs = [
+            (user_profile_text, hit.payload.get("content", hit.payload.get("title", "")))
+            for hit in hits
+        ]
+        scores = reranker.predict(pairs)
+        hits = [h for _, h in sorted(zip(scores, hits), key=lambda x: x[0], reverse=True)]
+
+    hits = hits[:top_k]
+
+    # Fallback: if filtered results are short, pad with best unseen cards from an unfiltered query
+    if len(hits) < top_k:
+        existing_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
+        fallback_hits = qdrant_client.search(
+            collection_name="policity_cards",
+            query_vector=query_vector,
+            limit=top_k * 4,
             with_payload=True,
         )
-        
-        # --- ADDED: Log the total number of hits found ---
-        logger.info("[search_policy_docs] Found %d hits for query: '%s'", len(hits), user_query)
-        
-        url_keys = {"url", "link", "source", "href", "출처", "source_url"}
-        lines    = []
-        for i, h in enumerate(hits, 1):
-            payload    = h.payload or {}
-            meta_parts = [
-                f"{k}: {v}"
-                for k, v in payload.items()
-                if isinstance(v, str) and v.strip() and k.lower() not in url_keys
+        if reranker and fallback_hits:
+            pairs = [
+                (user_profile_text, h.payload.get("content", h.payload.get("title", "")))
+                for h in fallback_hits
             ]
-            source_url = next(
-                (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
-                 if k in payload and payload[k]), ""
-            )
-            line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
-            if source_url:
-                line += f" | source_url: {source_url}"
-                
-            # --- ADDED: Log each individual formatted line ---
-            logger.info("[search_policy_docs] Hit %d added: %s", i, line)
-            
+            scores = reranker.predict(pairs)
+            fallback_hits = [h for _, h in sorted(zip(scores, fallback_hits), key=lambda x: x[0], reverse=True)]
+        for h in fallback_hits:
+            if len(hits) >= top_k:
+                break
+            if str(h.payload.get("card_id", h.id)) not in existing_ids:
+                hits.append(h)
+                existing_ids.add(str(h.payload.get("card_id", h.id)))
+
+    return {
+        "recommendations": [
+            {
+                "card_id":  str(h.payload.get("card_id", h.id)),
+                "title":    h.payload.get("title"),
+                "content":  (h.payload.get("content") or "")[:200],  # snippet for LLM (#7)
+                "score":    h.score,
+            }
+            for h in hits
+        ]
+    }
+
+
+# ── Policy doc search ─────────────────────────────────────────────────────────
+
+def _fetch_adjacent_chunks(
+    data_id: int,
+    chunk_index: int,
+    chunk_total: int,
+    qdrant_client,
+) -> List[Tuple[int, str]]:
+    """Return (chunk_index, chunk_text) for the chunks immediately before/after the given one (#6)."""
+    indices = []
+    if chunk_index > 0:
+        indices.append(chunk_index - 1)
+    if chunk_index + 1 < chunk_total:
+        indices.append(chunk_index + 1)
+
+    result = []
+    for idx in indices:
+        hits, _ = qdrant_client.scroll(
+            collection_name="policity_docs",
+            scroll_filter=Filter(must=[
+                FieldCondition(key="data_id",     match=MatchValue(value=data_id)),
+                FieldCondition(key="chunk_index", match=MatchValue(value=idx)),
+            ]),
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        if hits:
+            text = hits[0].payload.get("chunk_text", "").strip()
+            if text:
+                result.append((idx, text))
+    return result
+
+
+async def search_policy_docs(
+    user_query: str,
+    card_title: str = "",
+    category_id: Optional[int] = None,
+    top_k: int = 5,
+    qdrant_client=None,
+) -> str:
+    # #1: Anchor embedding to the card topic so "tell me more" queries hit the right domain
+    embed_query = f"{card_title}: {user_query}" if card_title else user_query
+    query_vec = embed(embed_query)
+
+    # #5: Filter by category when available
+    search_filter = None
+    if category_id is not None:
+        search_filter = Filter(must=[
+            FieldCondition(key="category_id", match=MatchValue(value=category_id))
+        ])
+
+    try:
+        # Fetch extra candidates for dedup + reranking (#2, #9)
+        raw_hits = qdrant_client.search(
+            collection_name="policity_docs",
+            query_vector=query_vec,
+            query_filter=search_filter,
+            score_threshold=SCORE_THRESHOLD,   # #3: drop irrelevant results
+            limit=top_k * 3,
+            with_payload=True,
+        )
+
+        logger.info(
+            "[search_policy_docs] %d raw hits (threshold=%.2f) for query: '%s'",
+            len(raw_hits), SCORE_THRESHOLD, user_query,
+        )
+
+        if not raw_hits:
+            return ""
+
+        # #2: Deduplicate — keep only the top-scoring chunk per article (data_id)
+        seen_data_ids: set[int] = set()
+        deduped = []
+        for h in raw_hits:
+            did = h.payload.get("data_id")
+            if did not in seen_data_ids:
+                seen_data_ids.add(did)
+                deduped.append(h)
+            if len(deduped) >= top_k * 2:
+                break
+
+        # #6: Expand each hit with adjacent chunks for richer context
+        expanded: List[Dict] = []
+        for h in deduped:
+            payload      = h.payload or {}
+            data_id      = payload.get("data_id")
+            chunk_index  = payload.get("chunk_index", 0)
+            chunk_total  = payload.get("chunk_total", 1)
+            center_text  = payload.get("chunk_text", "").strip()
+
+            if data_id is not None and chunk_total > 1:
+                adjacent = _fetch_adjacent_chunks(data_id, chunk_index, chunk_total, qdrant_client)
+                # Merge adjacent chunks in order around the center
+                all_chunks = sorted(
+                    [(chunk_index, center_text)] + adjacent,
+                    key=lambda x: x[0],
+                )
+                merged_text = " ".join(t for _, t in all_chunks)
+            else:
+                merged_text = center_text
+
+            expanded.append({
+                "score":      h.score,
+                "title":      payload.get("data_title", "").strip(),
+                "text":       merged_text,
+                "source_url": next(
+                    (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
+                     if k in payload and payload[k]),
+                    "",
+                ),
+            })
+
+        # #9: Rerank expanded results with cross-encoder
+        reranker = _get_reranker()
+        if reranker and expanded:
+            pairs  = [(user_query, doc["text"]) for doc in expanded]
+            scores = reranker.predict(pairs)
+            expanded = [doc for _, doc in sorted(zip(scores, expanded), key=lambda x: x[0], reverse=True)]
+
+        # Take final top_k
+        final = expanded[:top_k]
+
+        lines = []
+        for i, doc in enumerate(final, 1):
+            parts = [f"[문서 {i}] score={doc['score']:.4f}"]
+            if doc["title"]:
+                parts.append(f"제목: {doc['title']}")
+            if doc["text"]:
+                parts.append(f"내용: {doc['text']}")
+            if doc["source_url"]:
+                parts.append(f"SOURCE_URL: {doc['source_url']}")
+            line = "\n".join(parts)
+            logger.info("[search_policy_docs] Hit %d: %s", i, line[:120])
             lines.append(line)
-            
-        return "\n".join(lines)
-        
+
+        return "\n\n".join(lines)
+
     except Exception as e:
-        # --- IMPROVED: Log the actual exception so you know WHY it failed ---
         logger.warning("[search_policy_docs] Search failed, returning empty context. Error: %s", e)
         return ""
-
-        
-
-# async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None) -> str:
-#     query_vec = embed(user_query)
-#     try:
-#         hits     = qdrant_client.search(
-#             collection_name="policity_docs",
-#             query_vector=query_vec,
-#             limit=top_k,
-#             with_payload=True,
-#         )
-#         url_keys = {"url", "link", "source", "href", "출처", "source_url"}
-#         lines    = []
-#         for i, h in enumerate(hits, 1):
-#             payload    = h.payload or {}
-#             meta_parts = [
-#                 f"{k}: {v}"
-#                 for k, v in payload.items()
-#                 if isinstance(v, str) and v.strip() and k.lower() not in url_keys
-#             ]
-#             source_url = next(
-#                 (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
-#                  if k in payload and payload[k]), ""
-#             )
-#             line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
-#             if source_url:
-#                 line += f" | source_url: {source_url}"
-#             lines.append(line)
-#         return "\n".join(lines)
-#     except Exception:
-#         logger.warning("[search_policy_docs] Search failed, returning empty context")
-#         return ""

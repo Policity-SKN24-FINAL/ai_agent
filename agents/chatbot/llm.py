@@ -21,21 +21,23 @@ SUMMARY_THRESHOLD = int(os.getenv("SUMMARY_THRESHOLD") or 10)
 openai_client = AsyncOpenAI()
 
 
-async def generate_answer_tool(
+def _build_answer_messages(
     user_query: str,
     context: str,
     extra_context: Optional[str] = None,
     chat_history: Optional[List[Dict]] = None,
-) -> Dict:
+) -> List[Dict]:
     system_content = (
         "You are a helpful political information assistant. "
-        "Answer STRICTLY using only the card context and policy documents provided. "
-        "If context is insufficient, respond: "
-        "'죄송합니다. 해당 질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해주시거나, 관련 카드를 확인해 주세요.' "
+        "Answer using the card context and policy documents provided. "
+        "If specific details are missing from the documents, supplement with general knowledge "
+        "and clearly note when you are doing so (e.g. '일반적으로...'). "
+        "Only use the fallback response '죄송합니다. 해당 질문에 대한 관련 정보를 찾을 수 없습니다. 다른 질문을 해주시거나, 관련 카드를 확인해 주세요.' "
+        "if the question is entirely unrelated to the provided card context. "
         "Be factual, balanced, and concise. Always respond in Korean. "
         "Limit to 1,500 characters. "
-        "When referencing information from policy documents, include its source as hyperlink "
-        "using the source_url field provided in the document context. "
+        "When referencing information from policy documents, MUST include its source as hyperlink"
+        "STRICTLY using the source_url field provided in the document context. "
         "If no source_url is available, omit the link."
     )
     context_block = f"Card context:\n{context}"
@@ -49,7 +51,16 @@ async def generate_answer_tool(
     messages  = [{"role": "system", "content": system_content}]
     messages += valid_history
     messages.append({"role": "user", "content": f"{context_block}\n\nQuestion: {user_query}"})
+    return messages
 
+
+async def generate_answer_tool(
+    user_query: str,
+    context: str,
+    extra_context: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> Dict:
+    messages = _build_answer_messages(user_query, context, extra_context, chat_history)
     response = await openai_client.chat.completions.create(
         model=OPENAI_MODEL,
         messages=messages,
@@ -60,6 +71,27 @@ async def generate_answer_tool(
         "answer":        response.choices[0].message.content.strip(),
         "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
     }
+
+
+async def generate_answer_tool_stream(
+    user_query: str,
+    context: str,
+    extra_context: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+):
+    """Async generator that yields text chunks from the LLM."""
+    messages = _build_answer_messages(user_query, context, extra_context, chat_history)
+    stream = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=1000,
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
 
 
 
@@ -96,8 +128,22 @@ async def compress_history(chat_history: List[Dict]) -> str:
 
 
 
-async def generate_recommend_message(user_profile_text: str, card_titles: str) -> str:
-    """Generate a short, friendly intro message for card recommendations stating a short reasoning to why the cards were recommended."""
+async def generate_recommend_message(
+    user_profile_text: str,
+    card_titles: str,
+    card_summaries: Optional[List[Dict]] = None,
+) -> str:
+    """Generate a short, friendly intro message for card recommendations (#7: uses content snippets for richer context)."""
+    # Build a richer card description block when content snippets are available
+    if card_summaries:
+        card_block = "\n".join(
+            f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
+            for s in card_summaries
+            if s.get("title")
+        )
+    else:
+        card_block = card_titles
+
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -114,12 +160,12 @@ async def generate_recommend_message(user_profile_text: str, card_titles: str) -
                     ),
                 },
                 {
-                    "role": "user", 
-                    "content": f"User Interests: {user_profile_text}\nRecommended Cards: {card_titles}"
+                    "role": "user",
+                    "content": f"User Interests: {user_profile_text}\nRecommended Cards:\n{card_block}"
                 },
             ],
             temperature=0.7,
-            max_tokens=80,  # Slightly increased to accommodate the reasoning
+            max_tokens=80,
         )
         return response.choices[0].message.content.strip()
     except Exception as exc:
