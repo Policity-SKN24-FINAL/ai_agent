@@ -31,7 +31,7 @@ def new_chat_card_recommendations(
     user_profile_text: str,
     seen_card_ids: Optional[list[int]] = None,
     qdrant_client: Optional[Any] = None,
-    top_k: int = 5,
+    top_k: int = 3,
 ) -> Dict[str, Any]:
     query_vector = embed(user_profile_text)
 

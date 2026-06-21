@@ -87,21 +87,21 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         )
 
     # ── Bias gate ─────────────────────────────────────────────────────────────
-    logger.info("[2/6] Running user query bias check...")
-    user_bias_result = check_content_bias(user_query, classifier)
-    logger.info("[2/6] Bias check result: passed=%s | reason=%s",
-                user_bias_result.get("passed", True), user_bias_result.get("reason"))
-    if not user_bias_result.get("passed", True):
-        logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
-        raise ChatBlockedError(
-            status_code=400,
-            detail={
-                "error":   "biased_query",
-                "status":  "BIASED",
-                "reason":  user_bias_result.get("reason", ""),
-                "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
-            },
-        )
+    # logger.info("[2/6] Running user query bias check...")
+    # user_bias_result = check_content_bias(user_query, classifier)
+    # logger.info("[2/6] Bias check result: passed=%s | reason=%s",
+    #             user_bias_result.get("passed", True), user_bias_result.get("reason"))
+    # if not user_bias_result.get("passed", True):
+    #     logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
+    #     raise ChatBlockedError(
+    #         status_code=400,
+    #         detail={
+    #             "error":   "biased_query",
+    #             "status":  "BIASED",
+    #             "reason":  user_bias_result.get("reason", ""),
+    #             "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
+    #         },
+    #     )
 
     # ── Unpack session state ──────────────────────────────────────────────────
     chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
@@ -226,7 +226,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         rec_result  = new_chat_card_recommendations(
             user_profile_text=user_profile_text,
             # seen_card_ids=payload["seen_card_ids"],
-            top_k=5,
+            top_k=3,
             qdrant_client=qdrant_client,
         )
 
@@ -251,7 +251,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         rec_result = new_chat_card_recommendations(
             user_profile_text=user_profile_text,
             # seen_card_ids=payload["seen_card_ids"],
-            top_k=5,
+            top_k=3,
             qdrant_client=qdrant_client
         )
 
