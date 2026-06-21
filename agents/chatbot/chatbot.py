@@ -293,11 +293,19 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             "extra_context": extra_context or None,
             "prompt_tokens": total_tokens,
         })
-    elif intent == "recommend_based_on_user_profile":
-        logger.info("[6/6][recommend_profile] Fetching recommendations by user profile...")
+    elif intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query"):
         user_profile_text = payload["user_profile_text"]
-        rec_result  = new_chat_card_recommendations(
-            user_profile_text=user_profile_text,
+        if intent == "recommend_based_on_user_query":
+            # classifier sets reply to "현재 관심: {extracted keywords}"
+            embed_text = reply.removeprefix("현재 관심:").strip() or user_profile_text
+            log_tag = "recommend_query"
+        else:
+            embed_text = user_profile_text
+            log_tag = "recommend_profile"
+
+        logger.info("[6/6][%s] Fetching recommendations | embed_text='%s'", log_tag, embed_text[:100])
+        rec_result = new_chat_card_recommendations(
+            user_profile_text=embed_text,
             # seen_card_ids=payload["seen_card_ids"],
             top_k=3,
             qdrant_client=qdrant_client,
@@ -306,40 +314,15 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         recommendations = rec_result["recommendations"]
         recommended_ids = [r["card_id"] for r in recommendations]
         hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
-        logger.info("[6/6][recommend_profile] Found %d cards: titles='%s'", len(recommendations), hits_titles_combined[:150])
+        logger.info("[6/6][%s] Found %d cards: titles='%s'", log_tag, len(recommendations), hits_titles_combined[:150])
 
         rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
-        logger.info("[6/6][recommend_profile] rec_message preview='%s'", (rec_message or "")[:100])
+        logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
 
         result.update({
-            "routing":                       "recommend",
-            "recommendations":               recommended_ids,
-            "message":                       rec_message,
-        })
-
-    elif intent == "recommend_based_on_user_query":
-        logger.info("[6/6][recommend_query] Fetching recommendations by user query...")
-        user_profile_text = payload["user_profile_text"]
-
-        rec_result = new_chat_card_recommendations(
-            user_profile_text=user_profile_text,
-            # seen_card_ids=payload["seen_card_ids"],
-            top_k=3,
-            qdrant_client=qdrant_client
-        )
-
-        recommendations = rec_result["recommendations"]
-        recommended_ids = [r["card_id"] for r in recommendations]
-        hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
-        logger.info("[6/6][recommend_query] Found %d cards: titles='%s'", len(recommendations), hits_titles_combined[:150])
-
-        rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
-        logger.info("[6/6][recommend_query] rec_message preview='%s'", (rec_message or "")[:100])
-
-        result.update({
-            "routing":                       "recommend",
-            "recommendations":               recommended_ids,
-            "message":                       rec_message,
+            "routing":         "recommend",
+            "recommendations": recommended_ids,
+            "message":         rec_message,
         })
 
     elif intent == "recommend_reason":
