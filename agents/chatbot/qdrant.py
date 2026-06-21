@@ -9,7 +9,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from qdrant_client import models
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ def new_chat_card_recommendations(
     user_profile_text: str,
     seen_card_ids: Optional[list[int]] = None,
     qdrant_client: Optional[Any] = None,
-    top_k: int = 5,
+    top_k: int = 3,
 ) -> Dict[str, Any]:
     query_vector = embed(user_profile_text)
 
@@ -123,7 +123,7 @@ def fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdra
     logger.info("[fetch_card_by_id] card_id='%s' collection='%s'", card_id, collection_name)
     results = qdrant_client.scroll(
         collection_name=collection_name,
-        scroll_filter=Filter(must=[FieldCondition(key="card_id", match=MatchValue(value=card_id))]),
+        scroll_filter=Filter(must=[FieldCondition(key="card_id", match=MatchValue(value=int(card_id)))]),
         limit=1,
         with_payload=True,
         with_vectors=False,
@@ -135,12 +135,16 @@ def fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdra
 async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None) -> str:
     query_vec = embed(user_query)
     try:
-        hits     = qdrant_client.search(
+        hits = qdrant_client.search(
             collection_name="policity_docs",
             query_vector=query_vec,
             limit=top_k,
             with_payload=True,
         )
+        
+        # --- ADDED: Log the total number of hits found ---
+        logger.info("[search_policy_docs] Found %d hits for query: '%s'", len(hits), user_query)
+        
         url_keys = {"url", "link", "source", "href", "출처", "source_url"}
         lines    = []
         for i, h in enumerate(hits, 1):
@@ -157,8 +161,48 @@ async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None
             line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
             if source_url:
                 line += f" | source_url: {source_url}"
+                
+            # --- ADDED: Log each individual formatted line ---
+            logger.info("[search_policy_docs] Hit %d added: %s", i, line)
+            
             lines.append(line)
+            
         return "\n".join(lines)
-    except Exception:
-        logger.warning("[search_policy_docs] Search failed, returning empty context")
+        
+    except Exception as e:
+        # --- IMPROVED: Log the actual exception so you know WHY it failed ---
+        logger.warning("[search_policy_docs] Search failed, returning empty context. Error: %s", e)
         return ""
+
+        
+
+# async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None) -> str:
+#     query_vec = embed(user_query)
+#     try:
+#         hits     = qdrant_client.search(
+#             collection_name="policity_docs",
+#             query_vector=query_vec,
+#             limit=top_k,
+#             with_payload=True,
+#         )
+#         url_keys = {"url", "link", "source", "href", "출처", "source_url"}
+#         lines    = []
+#         for i, h in enumerate(hits, 1):
+#             payload    = h.payload or {}
+#             meta_parts = [
+#                 f"{k}: {v}"
+#                 for k, v in payload.items()
+#                 if isinstance(v, str) and v.strip() and k.lower() not in url_keys
+#             ]
+#             source_url = next(
+#                 (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
+#                  if k in payload and payload[k]), ""
+#             )
+#             line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
+#             if source_url:
+#                 line += f" | source_url: {source_url}"
+#             lines.append(line)
+#         return "\n".join(lines)
+#     except Exception:
+#         logger.warning("[search_policy_docs] Search failed, returning empty context")
+#         return ""

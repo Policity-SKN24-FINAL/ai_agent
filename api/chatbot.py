@@ -84,6 +84,7 @@ class ChatResponse(BaseModel):
 
 
 class RecommendationRequest(BaseModel):
+    user_id: int
     user_profile_text: str
     seen_card_ids: list[int] = []
     top_k: int = 5
@@ -135,6 +136,10 @@ async def recommend_cards(body: RecommendationRequest):
     관련 카드를 검색해 반환합니다. (첫 채팅 / 신규 세션 전용)
     """
     try:
+        logger.info("[recommendations] START | user_id=%s | top_k=%s | seen_card_ids=%s | user_profile_text='%s'",
+                    body.user_id, body.top_k, body.seen_card_ids, (body.user_profile_text or "")[:100])
+
+        logger.info("[recommendations] Searching Qdrant for matching cards...")
         raw = new_chat_card_recommendations(
             user_profile_text=body.user_profile_text,
             seen_card_ids=body.seen_card_ids,
@@ -143,6 +148,7 @@ async def recommend_cards(body: RecommendationRequest):
         )
 
         recommendations = raw["recommendations"]
+        logger.info("[recommendations] Qdrant returned %d results.", len(recommendations))
 
         hits = [
             CardHit(
@@ -155,7 +161,7 @@ async def recommend_cards(body: RecommendationRequest):
         ]
 
         if not hits:
-            logger.warning("카드 추천 결과 없음 user_id=%s", body.user_id)
+            logger.warning("[recommendations] No cards found for user_id=%s", body.user_id)
             return RecommendationResponse(
                 user_id=body.user_id,
                 message="아직 추천할 카드를 찾지 못했어요. 관심사를 조금 더 알려주시면 더 잘 찾아드릴게요!",
@@ -164,8 +170,13 @@ async def recommend_cards(body: RecommendationRequest):
             )
 
         hits_titles_combined = ", ".join(hit.title for hit in hits if hit.title)
-        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        logger.info("[recommendations] Card titles: '%s'", hits_titles_combined)
 
+        logger.info("[recommendations] Generating recommendation message...")
+        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
+
+        logger.info("[recommendations] DONE | user_id=%s | total=%d", body.user_id, len(hits))
         return RecommendationResponse(
             user_id=body.user_id,
             message=message,
