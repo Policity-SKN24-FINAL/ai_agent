@@ -145,26 +145,26 @@ async def search_policy_docs(user_query: str, top_k: int = 5, qdrant_client=None
         # --- ADDED: Log the total number of hits found ---
         logger.info("[search_policy_docs] Found %d hits for query: '%s'", len(hits), user_query)
         
-        url_keys = {"url", "link", "source", "href", "출처", "source_url"}
-        lines    = []
+        lines = []
         for i, h in enumerate(hits, 1):
             payload    = h.payload or {}
-            meta_parts = [
-                f"{k}: {v}"
-                for k, v in payload.items()
-                if isinstance(v, str) and v.strip() and k.lower() not in url_keys
-            ]
+            title      = payload.get("data_title", "").strip()
+            content    = payload.get("chunk_text", "").strip()
             source_url = next(
                 (payload[k] for k in ("source_url", "url", "link", "href", "출처", "source")
                  if k in payload and payload[k]), ""
             )
-            line = f"[{i}] (policity_docs, score={h.score:.4f}) {' | '.join(meta_parts)}"
+
+            parts = [f"[문서 {i}] score={h.score:.4f}"]
+            if title:
+                parts.append(f"제목: {title}")
+            if content:
+                parts.append(f"내용: {content}")
             if source_url:
-                line += f" | source_url: {source_url}"
-                
-            # --- ADDED: Log each individual formatted line ---
-            logger.info("[search_policy_docs] Hit %d added: %s", i, line)
-            
+                parts.append(f"SOURCE_URL: {source_url}")
+
+            line = "\n".join(parts)
+            logger.info("[search_policy_docs] Hit %d added: %s", i, line[:120])
             lines.append(line)
             
         return "\n".join(lines)

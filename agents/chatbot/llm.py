@@ -36,8 +36,8 @@ async def generate_answer_tool(
         "if the question is entirely unrelated to the provided card context. "
         "Be factual, balanced, and concise. Always respond in Korean. "
         "Limit to 1,500 characters. "
-        "When referencing information from policy documents, include its source as hyperlink "
-        "using the source_url field provided in the document context. "
+        "When referencing information from policy documents, MUST include its source as hyperlink"
+        "STRICTLY using the source_url field provided in the document context. "
         "If no source_url is available, omit the link."
     )
     context_block = f"Card context:\n{context}"
