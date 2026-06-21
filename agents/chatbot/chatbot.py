@@ -17,6 +17,7 @@ from .llm import (
     classify_user_intent,
     compress_history,
     generate_answer_tool,
+    generate_clarifying_question,
     generate_recommend_message,
 )
 from .qdrant import (
@@ -32,6 +33,19 @@ logger = logging.getLogger(__name__)
 OPENAI_MODEL     = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 MAX_BIAS_RETRIES = 2
 RECENT_TURNS_KEEP = int(os.getenv("RECENT_TURNS_KEEP") or 4)
+
+_RECOMMEND_KEYWORDS = {
+    "추천", "추천해", "추천해줘", "추천해주세요", "추천받고",
+    "알려줘", "알려주세요", "보여줘", "보여주세요",
+    "비슷한", "관련된", "관련 카드", "다른 카드", "다른 정책",
+    "어떤 게 있", "뭐가 있", "뭐 있어", "뭐 있나",
+    "찾아줘", "찾아주세요", "검색해줘",
+}
+
+def _query_signals_recommendation(query: str) -> bool:
+    """Return True only if the query contains explicit recommendation-seeking language."""
+    q = query.strip()
+    return any(kw in q for kw in _RECOMMEND_KEYWORDS)
 
 _sync_openai_client = OpenAI()
 classifier = BiasClassifier()
@@ -140,6 +154,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     user_messages = [msg for msg in chat_history if msg.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
 
+    allow_recommend = _query_signals_recommendation(user_query)
+    if not allow_recommend:
+        logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
+
     classification = await classify_user_intent(
         user_query=user_query,
         # chat_summary=payload["chat_summary"],
@@ -150,6 +168,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         last_2_user_msgs=last_2_user_msgs,
         # card inquiry
         card_context=card_context,
+        allow_recommend=allow_recommend,
     )
 
     intent       = classification["intent"]
@@ -186,6 +205,24 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         })
 
     elif intent == "card_inquiry":
+        if not card_context:
+            logger.info("[6/6][card_inquiry] No card context — generating clarifying question via LLM.")
+            clarifying_q = await generate_clarifying_question(
+                user_query=user_query,
+                user_profile_text=payload.get("user_profile_text") or "",
+            )
+            logger.info("[6/6][card_inquiry] Clarifying question: '%s'", clarifying_q)
+            result.update({
+                "routing": "card_inquiry",
+                "answer":  clarifying_q,
+            })
+            chat_history.append({"role": "user",      "content": user_query})
+            chat_history.append({"role": "assistant", "content": result["answer"]})
+            result["chat_history"] = chat_history
+            logger.info("━━━ [handle_chat_request] DONE | routing=card_inquiry (clarify) | tokens=%s | history_len=%d",
+                        result.get("prompt_tokens"), len(chat_history))
+            return result
+
         logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
         # todo: RAG
         extra_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
