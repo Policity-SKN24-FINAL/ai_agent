@@ -25,7 +25,7 @@ from .qdrant import (
     _build_card_context,
     fetch_card_by_id,
     new_chat_card_recommendations,
-    recommend_cards_tool,
+    # recommend_cards_tool,
     search_policy_docs,
 )
 

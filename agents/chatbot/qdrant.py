@@ -82,35 +82,35 @@ def new_chat_card_recommendations(
     # return card_ids
 
 
-def recommend_cards_tool(
-    #todo: maybe add target_categories
-    user_query: str,
-    exclude_card_id: Optional[str],
-    top_k: int = 3,
-    qdrant_client=None,
-) -> Dict:
-    """Semantic search over the policity_cards collection, excluding the current card."""
-    logger.info("[recommend_cards_tool] query='%s' | exclude=%s | top_k=%d",
-                user_query[:60], exclude_card_id, top_k)
-    query_vec = embed(user_query)
+# def recommend_cards_tool(
+#     #todo: maybe add target_categories
+#     user_query: str,
+#     exclude_card_id: Optional[str],
+#     top_k: int = 3,
+#     qdrant_client=None,
+# ) -> Dict:
+#     """Semantic search over the policity_cards collection, excluding the current card."""
+#     logger.info("[recommend_cards_tool] query='%s' | exclude=%s | top_k=%d",
+#                 user_query[:60], exclude_card_id, top_k)
+#     query_vec = embed(user_query)
 
-    must_not = []
-    if exclude_card_id:
-        must_not.append(FieldCondition(key="card_id", match=MatchValue(value=exclude_card_id)))
+#     must_not = []
+#     if exclude_card_id:
+#         must_not.append(FieldCondition(key="card_id", match=MatchValue(value=exclude_card_id)))
 
-    hits = qdrant_client.search(
-        collection_name="policity_cards",
-        query_vector=query_vec,
-        query_filter=Filter(must_not=must_not) if must_not else None,
-        limit=top_k,
-        with_payload=True,
-    )
-    return {
-        "recommendations": [
-            {"card_id": str(h.payload.get("card_id", h.id)), "score": h.score}
-            for h in hits
-        ]
-    }
+#     hits = qdrant_client.search(
+#         collection_name="policity_cards",
+#         query_vector=query_vec,
+#         query_filter=Filter(must_not=must_not) if must_not else None,
+#         limit=top_k,
+#         with_payload=True,
+#     )
+#     return {
+#         "recommendations": [
+#             {"card_id": str(h.payload.get("card_id", h.id)), "score": h.score}
+#             for h in hits
+#         ]
+#     }
 
 
 def _build_card_context(payload: Dict) -> str:
