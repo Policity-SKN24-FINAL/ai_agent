@@ -42,6 +42,7 @@ class PolicyCardGenerator:
             "bias_log": {},
             "bias_skip_card": False,
             "save_to_db": save,
+            "debate_topic": "",
             "card_data": None,
             "card_id": None,
             "error": None,
@@ -53,11 +54,12 @@ class PolicyCardGenerator:
 
         card_data = result.get("card_data")
         return {
-            "card_id": result.get("card_id"),
-            "card_type": card_type,
-            "title": card_data.get("title", ""),
-            "intro": card_data.get("intro", ""),
-            "tabs": card_data.get("tabs", {}),
+            "card_id":     result.get("card_id"),
+            "card_type":   card_type,
+            "title":       card_data.get("title", ""),
+            "intro":       card_data.get("intro", ""),
+            "debate_topic": card_data.get("debate_topic", result.get("debate_topic", "")),
+            "tabs":        card_data.get("tabs", {}),
         }
 
     def _build_graph(self) -> StateGraph:
@@ -70,6 +72,7 @@ class PolicyCardGenerator:
         g.add_node("run_pro_branch", nm.run_pro_branch)
         g.add_node("run_con_branch", nm.run_con_branch)
         g.add_node("assemble", nm.assemble_node)
+        g.add_node("generate_debate_topic", nm.generate_debate_topic_node)
         g.add_node("save", nm.save_node)
 
         g.add_edge(START, "extract_facts")
@@ -94,6 +97,10 @@ class PolicyCardGenerator:
 
         g.add_conditional_edges(
             "assemble",
+            lambda s: END if s.get("bias_skip_card") or s.get("error") else "generate_debate_topic",
+        )
+        g.add_conditional_edges(
+            "generate_debate_topic",
             lambda s: "save" if s.get("save_to_db") and not s.get("error") else END,
         )
         g.add_edge("save", END)

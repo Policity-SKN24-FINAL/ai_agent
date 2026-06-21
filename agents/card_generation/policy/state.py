@@ -26,6 +26,9 @@ class PolicyCardState(TypedDict, total=False):
     bias_skip_card:   bool
     save_to_db:       bool
 
+    # ── 토론 주제 ─────────────────────────────────────────────────────────────
+    debate_topic:     Optional[str]
+
     # ── 최종 결과 ─────────────────────────────────────────────────────────────
     card_data:        Optional[Dict]
     card_id:          Optional[int]
