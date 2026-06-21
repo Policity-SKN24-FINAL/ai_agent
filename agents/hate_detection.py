@@ -12,11 +12,64 @@ debate, chatbot 등 여러 에이전트에서 재사용 가능.
 """
 from __future__ import annotations
 
+import logging
 from typing import Dict
+
+from openai import AsyncOpenAI
 
 # debate 폴더의 filters, hate_vector 재사용
 from agents.debate.filters import quick_filter
 from agents.debate.hate_vector import vector_hate_filter, init_hate_collection
+
+logger = logging.getLogger(__name__)
+_async_openai = AsyncOpenAI()
+
+
+async def llm_profanity_check(text: str) -> Dict:
+    """
+    LLM 기반 3차 필터 — 사전에 없는 한국어 욕설·비속어·혐오 표현 탐지.
+
+    Returns
+    -------
+    {"passed": bool, "matched": str, "message": str}
+    """
+    try:
+        response = await _async_openai.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a Korean profanity and hate-speech detector. "
+                        "Given a user message, decide if it contains ANY Korean swear words, "
+                        "insults, derogatory slang, sexual harassment, or hate speech — "
+                        "including slang spellings, abbreviations (e.g. ㅅㅂ, ㅂㅅ), "
+                        "and creative evasions. "
+                        "Reply with ONLY valid JSON, no markdown:\n"
+                        '{"flagged": true/false, "matched": "<the offending word or phrase, empty string if none>"}'
+                    ),
+                },
+                {"role": "user", "content": text},
+            ],
+            temperature=0,
+            max_tokens=60,
+        )
+        import json
+        parsed = json.loads(response.choices[0].message.content)
+        if parsed.get("flagged"):
+            matched = parsed.get("matched", "")
+            return {
+                "passed": False,
+                "matched": matched,
+                "message": (
+                    f"욕설 또는 비속어('{matched}')가 포함되어 있습니다. "
+                    "정중한 표현으로 다시 작성해주세요."
+                ),
+            }
+    except Exception as exc:
+        logger.warning("LLM profanity check failed (skipping): %s", exc)
+
+    return {"passed": True, "matched": "", "message": ""}
 
 
 def run_hate_detection(
@@ -75,4 +128,4 @@ def run_hate_detection(
     return {"passed": True, "violation_type": "none", "matched": "", "message": ""}
 
 
-__all__ = ["run_hate_detection", "init_hate_collection"]
+__all__ = ["run_hate_detection", "llm_profanity_check", "init_hate_collection"]
