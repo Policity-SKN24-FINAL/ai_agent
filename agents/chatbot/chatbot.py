@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from openai import OpenAI
 
@@ -88,6 +88,8 @@ async def _handle_daily_life(reply: str, **_) -> Dict[str, Any]:
 async def _handle_card_inquiry(
     user_query: str,
     card_context: str,
+    card_title: str,
+    category_id: Optional[int],
     user_profile_text: str,
     total_tokens: int,
     qdrant_client,
@@ -103,8 +105,12 @@ async def _handle_card_inquiry(
         return {"routing": "card_inquiry", "answer": clarifying_q}
 
     logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
-    # todo: RAG
-    extra_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
+    extra_context = await search_policy_docs(
+        user_query,
+        card_title=card_title,
+        category_id=category_id,
+        qdrant_client=qdrant_client,
+    )
     logger.info("[6/6][card_inquiry] extra_context found: %s chars", len(extra_context) if extra_context else 0)
     answer = None
     for attempt in range(MAX_BIAS_RETRIES + 1):
@@ -141,6 +147,7 @@ async def _handle_recommend(
     intent: str,
     reply: str,
     user_profile_text: str,
+    seen_card_ids: Optional[list],
     qdrant_client,
     **_,
 ) -> Dict[str, Any]:
@@ -155,7 +162,7 @@ async def _handle_recommend(
     logger.info("[6/6][%s] Fetching recommendations | embed_text='%s'", log_tag, embed_text[:100])
     rec_result = new_chat_card_recommendations(
         user_profile_text=embed_text,
-        # seen_card_ids=payload["seen_card_ids"],
+        seen_card_ids=seen_card_ids or [],  # #4: exclude already-seen cards
         top_k=3,
         qdrant_client=qdrant_client,
     )
@@ -163,9 +170,14 @@ async def _handle_recommend(
     recommendations = rec_result["recommendations"]
     recommended_ids = [r["card_id"] for r in recommendations]
     hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
+    # #7: pass content snippets so the LLM can write a more specific intro message
+    card_summaries = [
+        {"title": r.get("title", ""), "content": r.get("content", "")}
+        for r in recommendations
+    ]
     logger.info("[6/6][%s] Found %d cards: titles='%s'", log_tag, len(recommendations), hits_titles_combined[:150])
 
-    rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
+    rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries)
     logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
 
     return {
@@ -290,14 +302,19 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
 
     # ── Fetch card context ────────────────────────────────────────────────────
     logger.info("[4/6] Fetching card context: card_id=%s", card_id)
-    card_context = ""
+    card_context  = ""
+    card_title    = ""
+    category_id   = None
     if card_id:
         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
         card_context = _build_card_context(card_payload)
+        card_title   = card_payload.get("title", "")
+        category_id  = card_payload.get("category_id")
         if not card_payload:
             logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
         else:
-            logger.info("[4/6] Card context built. preview='%s'", card_context[:150])
+            logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
+                        card_title, category_id, card_context[:120])
     else:
         logger.info("[4/6] No card_id provided, skipping card context fetch.")
 
@@ -352,7 +369,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             reply=reply,
             user_query=user_query,
             card_context=card_context,
+            card_title=card_title,
+            category_id=category_id,
             user_profile_text=payload.get("user_profile_text") or "",
+            seen_card_ids=payload.get("seen_card_ids") or [],
             total_tokens=total_tokens,
             qdrant_client=qdrant_client,
         )

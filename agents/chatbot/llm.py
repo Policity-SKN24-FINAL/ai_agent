@@ -98,8 +98,22 @@ async def compress_history(chat_history: List[Dict]) -> str:
 
 
 
-async def generate_recommend_message(user_profile_text: str, card_titles: str) -> str:
-    """Generate a short, friendly intro message for card recommendations stating a short reasoning to why the cards were recommended."""
+async def generate_recommend_message(
+    user_profile_text: str,
+    card_titles: str,
+    card_summaries: Optional[List[Dict]] = None,
+) -> str:
+    """Generate a short, friendly intro message for card recommendations (#7: uses content snippets for richer context)."""
+    # Build a richer card description block when content snippets are available
+    if card_summaries:
+        card_block = "\n".join(
+            f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
+            for s in card_summaries
+            if s.get("title")
+        )
+    else:
+        card_block = card_titles
+
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -116,12 +130,12 @@ async def generate_recommend_message(user_profile_text: str, card_titles: str) -
                     ),
                 },
                 {
-                    "role": "user", 
-                    "content": f"User Interests: {user_profile_text}\nRecommended Cards: {card_titles}"
+                    "role": "user",
+                    "content": f"User Interests: {user_profile_text}\nRecommended Cards:\n{card_block}"
                 },
             ],
             temperature=0.7,
-            max_tokens=80,  # Slightly increased to accommodate the reasoning
+            max_tokens=80,
         )
         return response.choices[0].message.content.strip()
     except Exception as exc:

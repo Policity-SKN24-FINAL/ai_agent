@@ -183,8 +183,14 @@ async def recommend_cards(body: RecommendationRequest):
         hits_titles_combined = ", ".join(hit.title for hit in hits if hit.title)
         logger.info("[recommendations] Card titles: '%s'", hits_titles_combined)
 
+        # #7: pass content snippets so the LLM can write a more specific intro message
+        card_summaries = [
+            {"title": hit.title or "", "content": (hit.payload or {}).get("content", "") if hit.payload else ""}
+            for hit in hits
+        ]
+
         logger.info("[recommendations] Generating recommendation message...")
-        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined)
+        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined, card_summaries)
         logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
 
         logger.info("[recommendations] DONE | user_id=%s | total=%d", body.user_id, len(hits))
