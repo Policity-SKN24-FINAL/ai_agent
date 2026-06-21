@@ -6,7 +6,7 @@ debate_agent/hate_vector.py
   init_hate_collection()  → Qdrant "hate_speech" 컬렉션에 예시 문장 임베딩 저장
   vector_hate_filter()    → 입력 문장 임베딩 후 유사도 검색 → threshold 이상이면 차단
 
-임베딩: OpenAI text-embedding-3-small (1536d)
+임베딩: jhgan/ko-sroberta-multitask (768d)
 임계값: 기본 0.82 (조정 가능)
 
 카테고리별 예시 문장:
@@ -20,15 +20,25 @@ from __future__ import annotations
 
 import logging
 import uuid
+from pathlib import Path
 from typing import Dict, List, Optional
 
-from openai import OpenAI
+from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
 HATE_COLLECTION = "hate_speech"
-EMBED_MODEL = "text-embedding-3-small"
-EMBED_DIM = 1536
+EMBED_MODEL = "jhgan/ko-sroberta-multitask"
+EMBED_DIM = 768
+
+_st_model: SentenceTransformer | None = None
+
+
+def _get_st_model() -> SentenceTransformer:
+    global _st_model
+    if _st_model is None:
+        _st_model = SentenceTransformer(EMBED_MODEL)
+    return _st_model
 
 # ════════════════════════════════════════════════════════════════════════════
 # 혐오표현 예시 문장 (카테고리별)
@@ -95,13 +105,10 @@ HATE_EXAMPLES: List[Dict] = [
 # 임베딩 헬퍼
 # ════════════════════════════════════════════════════════════════════════════
 
-def _embed(texts: List[str], openai_client: OpenAI) -> List[List[float]]:
-    """OpenAI text-embedding-3-small으로 배치 임베딩"""
-    resp = openai_client.embeddings.create(
-        model=EMBED_MODEL,
-        input=texts,
-    )
-    return [d.embedding for d in resp.data]
+def _embed(texts: List[str]) -> List[List[float]]:
+    """ko-sroberta-multitask으로 배치 임베딩 (768d)"""
+    model = _get_st_model()
+    return model.encode(texts, convert_to_numpy=True).tolist()
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -129,7 +136,7 @@ def _load_examples(dataset_path: Optional[str] = None) -> List[Dict]:
 
 def init_hate_collection(
     qdrant_client,
-    openai_client: OpenAI,
+    openai_client=None,  # 하위 호환용 (미사용)
     force_reinit: bool = False,
     dataset_path: Optional[str] = None,
     batch_size: int = 100,
@@ -140,7 +147,6 @@ def init_hate_collection(
     Parameters
     ----------
     qdrant_client  : QdrantClient (local file or server)
-    openai_client  : OpenAI 클라이언트
     force_reinit   : True이면 기존 컬렉션 삭제 후 재생성
     dataset_path   : hate_dataset.json 경로 (None이면 내장 예시 사용)
     batch_size     : 임베딩 배치 크기
@@ -173,7 +179,7 @@ def init_hate_collection(
     for start in range(0, total, batch_size):
         batch = examples[start:start + batch_size]
         texts = [ex["text"] for ex in batch]
-        vectors = _embed(texts, openai_client)
+        vectors = _embed(texts)
 
         points = [
             qmodels.PointStruct(
@@ -199,7 +205,7 @@ def init_hate_collection(
 def vector_hate_filter(
     text: str,
     qdrant_client,
-    openai_client: OpenAI,
+    openai_client=None,  # 하위 호환용 (미사용)
     threshold: float = 0.82,
     top_k: int = 3,
 ) -> Dict:
@@ -211,7 +217,6 @@ def vector_hate_filter(
     ----------
     text           : 검사할 사용자 입력
     qdrant_client  : QdrantClient
-    openai_client  : OpenAI 클라이언트
     threshold      : 차단 임계값 (기본 0.82, 높을수록 엄격)
     top_k          : 검색 결과 수
 
@@ -234,7 +239,7 @@ def vector_hate_filter(
                     "matched": "", "score": 0.0, "message": ""}
 
         # 입력 임베딩
-        vec = _embed([text], openai_client)[0]
+        vec = _embed([text])[0]
 
         # 유사도 검색 (qdrant-client 버전별 API 호환)
         try:
