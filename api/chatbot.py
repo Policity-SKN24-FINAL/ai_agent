@@ -8,7 +8,7 @@ POST /chat/recommendations  — 첫 채팅 카드 추천
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -65,22 +65,33 @@ class ChatRequest(BaseModel):
     seen_card_ids:     Optional[List[int]] = Field(default=None, description="Card IDs the user has already seen.")
 
 
-class ChatResponse(BaseModel):
+class _ChatResponseBase(BaseModel):
     chat_session_id: str
     card_id:         Optional[Union[str, int]] = None
-
-    routing:       str
-    intent_reason: Optional[str] = None
-
-    answer:          Optional[str]       = None
-    message:         Optional[str]       = None
-    recommendations: Optional[List[str]] = None
+    intent_reason:   Optional[str]             = None
+    recent_msg_ids:  List[int]
+    new_summary:     str
+    prompt_tokens:   int
+    foul_count:      int
 
 
-    recent_msg_ids: List[int]   
-    new_summary: str
-    prompt_tokens:          int
-    foul_count:             int
+class ConversationalChatResponse(_ChatResponseBase):
+    """Returned for daily_life, card_inquiry, and recommend_reason intents."""
+    routing: Literal["daily_life", "card_inquiry", "recommend_reason"]
+    answer:  str
+
+
+class RecommendChatResponse(_ChatResponseBase):
+    """Returned for recommend intent (profile- or query-based)."""
+    routing:         Literal["recommend"]
+    message:         str
+    recommendations: List[str]
+
+
+ChatResponse = Annotated[
+    Union[ConversationalChatResponse, RecommendChatResponse],
+    Field(discriminator="routing"),
+]
 
 
 class RecommendationRequest(BaseModel):
@@ -107,8 +118,8 @@ class RecommendationResponse(BaseModel):
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
 
 @router.post(
-    "/message", 
-    response_model=Union[ChatResponse, RecommendationResponse], 
+    "/message",
+    response_model=ChatResponse,
     summary="챗봇 메시지 전송"
 )
 async def send_message(body: ChatRequest):
