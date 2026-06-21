@@ -80,6 +80,130 @@ class ChatBlockedError(Exception):
         super().__init__(str(detail))
 
 
+async def _handle_daily_life(reply: str, **_) -> Dict[str, Any]:
+    logger.info("[6/6][daily_life] Using classifier reply directly.")
+    return {"routing": "daily_life", "answer": reply}
+
+
+async def _handle_card_inquiry(
+    user_query: str,
+    card_context: str,
+    user_profile_text: str,
+    total_tokens: int,
+    qdrant_client,
+    **_,
+) -> Dict[str, Any]:
+    if not card_context:
+        logger.info("[6/6][card_inquiry] No card context — generating clarifying question via LLM.")
+        clarifying_q = await generate_clarifying_question(
+            user_query=user_query,
+            user_profile_text=user_profile_text,
+        )
+        logger.info("[6/6][card_inquiry] Clarifying question: '%s'", clarifying_q)
+        return {"routing": "card_inquiry", "answer": clarifying_q}
+
+    logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
+    # todo: RAG
+    extra_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
+    logger.info("[6/6][card_inquiry] extra_context found: %s chars", len(extra_context) if extra_context else 0)
+    answer = None
+    for attempt in range(MAX_BIAS_RETRIES + 1):
+        logger.info("[6/6][card_inquiry] Generating answer (attempt %d/%d)...", attempt + 1, MAX_BIAS_RETRIES + 1)
+        generation = await generate_answer_tool(
+            user_query=user_query,
+            context=card_context,
+            extra_context=extra_context or None,
+        )
+        total_tokens += generation["prompt_tokens"]
+        candidate = generation["answer"]
+        logger.info("[6/6][card_inquiry] Answer candidate preview='%s'", (candidate or "")[:150])
+        bias_result = check_ai_bias(candidate, _sync_openai_client)
+        logger.info("[6/6][card_inquiry] AI bias check: is_biased=%s | reason=%s",
+                    bias_result.get("is_biased"), bias_result.get("reason"))
+        if not bias_result.get("is_biased", False):
+            answer = candidate
+            break
+        logger.warning("Bias in LLM output (attempt %d/%d): %s",
+                       attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("reason", ""))
+        if attempt == MAX_BIAS_RETRIES:
+            answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
+            logger.error("Max bias retries exhausted. Returning fallback.")
+
+    return {
+        "routing":       "card_inquiry",
+        "answer":        answer,
+        "extra_context": extra_context or None,
+        "prompt_tokens": total_tokens,
+    }
+
+
+async def _handle_recommend(
+    intent: str,
+    reply: str,
+    user_profile_text: str,
+    qdrant_client,
+    **_,
+) -> Dict[str, Any]:
+    if intent == "recommend_based_on_user_query":
+        # classifier sets reply to "현재 관심: {extracted keywords}"
+        embed_text = reply.removeprefix("현재 관심:").strip() or user_profile_text
+        log_tag = "recommend_query"
+    else:
+        embed_text = user_profile_text
+        log_tag = "recommend_profile"
+
+    logger.info("[6/6][%s] Fetching recommendations | embed_text='%s'", log_tag, embed_text[:100])
+    rec_result = new_chat_card_recommendations(
+        user_profile_text=embed_text,
+        # seen_card_ids=payload["seen_card_ids"],
+        top_k=3,
+        qdrant_client=qdrant_client,
+    )
+
+    recommendations = rec_result["recommendations"]
+    recommended_ids = [r["card_id"] for r in recommendations]
+    hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
+    logger.info("[6/6][%s] Found %d cards: titles='%s'", log_tag, len(recommendations), hits_titles_combined[:150])
+
+    rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
+    logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
+
+    return {
+        "routing":         "recommend",
+        "recommendations": recommended_ids,
+        "message":         rec_message,
+    }
+
+
+async def _handle_recommend_reason(
+    user_profile_text: str,
+    card_context: str,
+    total_tokens: int,
+    **_,
+) -> Dict[str, Any]:
+    logger.info("[6/6][recommend_reason] Generating recommendation rationale...")
+    generation = await generate_recommend_reason(
+        user_profile_text=user_profile_text,
+        card_context=card_context,
+    )
+    total_tokens += generation["prompt_tokens"]
+    logger.info("[6/6][recommend_reason] Answer preview='%s'", (generation["answer"] or "")[:100])
+    return {
+        "routing":       "recommend_reason",
+        "answer":        generation["answer"],
+        "prompt_tokens": total_tokens,
+    }
+
+
+_INTENT_HANDLERS = {
+    "daily_life":                      _handle_daily_life,
+    "card_inquiry":                    _handle_card_inquiry,
+    "recommend_based_on_user_profile": _handle_recommend,
+    "recommend_based_on_user_query":   _handle_recommend,
+    "recommend_reason":                _handle_recommend_reason,
+}
+
+
 async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Dict[str, Any]:
     """
 
@@ -215,132 +339,37 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
                 intent, reason, (reply or "")[:100], total_tokens)
 
 
-    result: Dict[str, Any] = {
-        "chat_session_id":               chat_session_id,
-        "card_id":                       card_id,
-        "routing":                       intent,
-        "intent_reason":                 classification["reason"],
-        "answer":                        None,
-        "message":                       None,
-        "recommendations":               None,
-        "new_summary":                  new_summary,
-        "recent_msg_ids":                  recent_msg_ids,
-        "prompt_tokens":                 total_tokens,
-    }
-
     # ── Route ─────────────────────────────────────────────────────────────────
-    # "intent": "<daily_life|card_inquiry|recommend_based_on_user_profile|recommend_based_on_user_query>",
-
     logger.info("[6/6] Routing to intent branch: '%s'", intent)
 
-    if intent == "daily_life":
-        logger.info("[6/6][daily_life] Using classifier reply directly.")
-        result.update({
-            "routing":                       "daily_life",
-            "answer":                        classification["reply"],
-        })
-
-    elif intent == "card_inquiry":
-        if not card_context:
-            logger.info("[6/6][card_inquiry] No card context — generating clarifying question via LLM.")
-            clarifying_q = await generate_clarifying_question(
-                user_query=user_query,
-                user_profile_text=payload.get("user_profile_text") or "",
-            )
-            logger.info("[6/6][card_inquiry] Clarifying question: '%s'", clarifying_q)
-            result.update({
-                "routing": "card_inquiry",
-                "answer":  clarifying_q,
-            })
-            chat_history.append({"role": "user",      "content": user_query})
-            chat_history.append({"role": "assistant", "content": result["answer"]})
-            result["chat_history"] = chat_history
-            logger.info("━━━ [handle_chat_request] DONE | routing=card_inquiry (clarify) | tokens=%s | history_len=%d",
-                        result.get("prompt_tokens"), len(chat_history))
-            return result
-
-        logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
-        # todo: RAG
-        extra_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
-        logger.info("[6/6][card_inquiry] extra_context found: %s chars", len(extra_context) if extra_context else 0)
-        answer        = None
-        for attempt in range(MAX_BIAS_RETRIES + 1):
-            logger.info("[6/6][card_inquiry] Generating answer (attempt %d/%d)...", attempt + 1, MAX_BIAS_RETRIES + 1)
-            generation   = await generate_answer_tool(
-                user_query=user_query,
-                context=card_context,
-                extra_context=extra_context or None,
-            )
-            total_tokens += generation["prompt_tokens"]
-            candidate     = generation["answer"]
-
-            logger.info("[6/6][card_inquiry] Answer candidate preview='%s'", (candidate or "")[:150])
-            bias_result = check_ai_bias(candidate, _sync_openai_client)
-            logger.info("[6/6][card_inquiry] AI bias check: is_biased=%s | reason=%s",
-                        bias_result.get("is_biased"), bias_result.get("reason"))
-            if not bias_result.get("is_biased", False):
-                answer = candidate
-                break
-            logger.warning("Bias in LLM output (attempt %d/%d): %s",
-                           attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("reason", ""))
-            if attempt == MAX_BIAS_RETRIES:
-                answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
-                logger.error("Max bias retries exhausted. Returning fallback.")
-
-        result.update({
-            "routing":       "card_inquiry",
-            "answer":        answer,
-            "extra_context": extra_context or None,
-            "prompt_tokens": total_tokens,
-        })
-    elif intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query"):
-        user_profile_text = payload["user_profile_text"]
-        if intent == "recommend_based_on_user_query":
-            # classifier sets reply to "현재 관심: {extracted keywords}"
-            embed_text = reply.removeprefix("현재 관심:").strip() or user_profile_text
-            log_tag = "recommend_query"
-        else:
-            embed_text = user_profile_text
-            log_tag = "recommend_profile"
-
-        logger.info("[6/6][%s] Fetching recommendations | embed_text='%s'", log_tag, embed_text[:100])
-        rec_result = new_chat_card_recommendations(
-            user_profile_text=embed_text,
-            # seen_card_ids=payload["seen_card_ids"],
-            top_k=3,
+    handler = _INTENT_HANDLERS.get(intent)
+    if handler is None:
+        logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
+        partial: Dict[str, Any] = {}
+    else:
+        partial = await handler(
+            intent=intent,
+            reply=reply,
+            user_query=user_query,
+            card_context=card_context,
+            user_profile_text=payload.get("user_profile_text") or "",
+            total_tokens=total_tokens,
             qdrant_client=qdrant_client,
         )
 
-        recommendations = rec_result["recommendations"]
-        recommended_ids = [r["card_id"] for r in recommendations]
-        hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
-        logger.info("[6/6][%s] Found %d cards: titles='%s'", log_tag, len(recommendations), hits_titles_combined[:150])
-
-        rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
-        logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
-
-        result.update({
-            "routing":         "recommend",
-            "recommendations": recommended_ids,
-            "message":         rec_message,
-        })
-
-    elif intent == "recommend_reason":
-        logger.info("[6/6][recommend_reason] Generating recommendation rationale...")
-        generation = await generate_recommend_reason(
-            user_profile_text=payload.get("user_profile_text") or "",
-            card_context=card_context,
-        )
-        total_tokens += generation["prompt_tokens"]
-        logger.info("[6/6][recommend_reason] Answer preview='%s'", (generation["answer"] or "")[:100])
-        result.update({
-            "routing":       "recommend_reason",
-            "answer":        generation["answer"],
-            "prompt_tokens": total_tokens,
-        })
-
-    else:
-        logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
+    result: Dict[str, Any] = {
+        "chat_session_id": chat_session_id,
+        "card_id":         card_id,
+        "routing":         intent,
+        "intent_reason":   reason,
+        "answer":          None,
+        "message":         None,
+        "recommendations": None,
+        "new_summary":     new_summary,
+        "recent_msg_ids":  recent_msg_ids,
+        "prompt_tokens":   total_tokens,
+        **partial,
+    }
 
     # ── Append turn to history ────────────────────────────────────────────────
     chat_history.append({"role": "user",      "content": user_query})
