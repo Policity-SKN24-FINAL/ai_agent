@@ -11,7 +11,7 @@ from typing import Any, Dict
 from openai import OpenAI
 
 from agents.bias_check import BiasClassifier, check_ai_bias, check_content_bias
-from agents.hate_detection import run_hate_detection
+from agents.hate_detection import run_hate_detection, llm_profanity_check
 
 from .llm import (
     classify_user_intent,
@@ -19,6 +19,7 @@ from .llm import (
     generate_answer_tool,
     generate_clarifying_question,
     generate_recommend_message,
+    generate_recommend_reason,
 )
 from .qdrant import (
     _build_card_context,
@@ -42,10 +43,21 @@ _RECOMMEND_KEYWORDS = {
     "찾아줘", "찾아주세요", "검색해줘",
 }
 
+_RECOMMEND_REASON_KEYWORDS = {
+    "왜 추천", "왜 보여", "왜 이 카드", "왜 이걸",
+    "어떤 이유로", "무슨 이유로", "추천한 이유", "추천해준 이유",
+    "추천 이유", "왜 나한테", "왜 내게",
+}
+
 def _query_signals_recommendation(query: str) -> bool:
     """Return True only if the query contains explicit recommendation-seeking language."""
     q = query.strip()
     return any(kw in q for kw in _RECOMMEND_KEYWORDS)
+
+def _query_signals_recommend_reason(query: str) -> bool:
+    """Return True only if the query is asking WHY a card was recommended."""
+    q = query.strip()
+    return any(kw in q for kw in _RECOMMEND_REASON_KEYWORDS)
 
 _sync_openai_client = OpenAI()
 classifier = BiasClassifier()
@@ -97,6 +109,26 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
                 "censored":   user_query.replace(hate_result["matched"], "*" * len(hate_result["matched"])) if hate_result["matched"] else user_query,
                 "layer":      hate_result["violation_type"],
                 "categories": {hate_result["violation_type"]: True},
+            },
+        )
+
+    # ── LLM profanity gate (3rd layer) ───────────────────────────────────────
+    logger.info("[1b/6] Running LLM profanity check...")
+    llm_profanity_result = await llm_profanity_check(user_query)
+    logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
+                llm_profanity_result["passed"], llm_profanity_result.get("matched"))
+    if not llm_profanity_result["passed"]:
+        matched = llm_profanity_result.get("matched", "")
+        logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
+        raise ChatBlockedError(
+            status_code=400,
+            detail={
+                "error":      "profanity_detected",
+                "status":     "PROFANE",
+                "reason":     llm_profanity_result["message"],
+                "censored":   user_query.replace(matched, "*" * len(matched)) if matched else user_query,
+                "layer":      "llm_profanity",
+                "categories": {"llm_profanity": True},
             },
         )
 
@@ -155,8 +187,11 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     last_2_user_msgs = user_messages[-2:]
 
     allow_recommend = _query_signals_recommendation(user_query)
+    allow_recommend_reason = _query_signals_recommend_reason(user_query)
     if not allow_recommend:
         logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
+    if not allow_recommend_reason:
+        logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
 
     classification = await classify_user_intent(
         user_query=user_query,
@@ -169,6 +204,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         # card inquiry
         card_context=card_context,
         allow_recommend=allow_recommend,
+        allow_recommend_reason=allow_recommend_reason,
     )
 
     intent       = classification["intent"]
@@ -304,6 +340,20 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             "routing":                       "recommend",
             "recommendations":               recommended_ids,
             "message":                       rec_message,
+        })
+
+    elif intent == "recommend_reason":
+        logger.info("[6/6][recommend_reason] Generating recommendation rationale...")
+        generation = await generate_recommend_reason(
+            user_profile_text=payload.get("user_profile_text") or "",
+            card_context=card_context,
+        )
+        total_tokens += generation["prompt_tokens"]
+        logger.info("[6/6][recommend_reason] Answer preview='%s'", (generation["answer"] or "")[:100])
+        result.update({
+            "routing":       "recommend_reason",
+            "answer":        generation["answer"],
+            "prompt_tokens": total_tokens,
         })
 
     else:

@@ -158,6 +158,41 @@ async def generate_clarifying_question(user_query: str, user_profile_text: str) 
         return "어떤 정책에 대해 궁금하신가요? 카드를 선택하시면 더 정확한 답변을 드릴 수 있어요."
 
 
+async def generate_recommend_reason(user_profile_text: str, card_context: str) -> Dict[str, Any]:
+    """Explain to the user why a specific card was recommended based on their profile."""
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a friendly Korean political information assistant. "
+                        "The user is asking why a specific card was recommended to them. "
+                        "Using the user's interest profile and the card's content, write a short, warm explanation in Korean "
+                        "connecting the user's interests to what makes this card relevant for them. "
+                        "Be specific — mention the actual interests and card topic. "
+                        "Do not exceed 200 characters. Reply with ONLY the explanation, no quotes."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"User profile:\n{user_profile_text}\n\nCard:\n{card_context}",
+                },
+            ],
+            temperature=0.7,
+            max_tokens=150,
+        )
+        prompt_tokens = response.usage.prompt_tokens if response.usage else 0
+        return {
+            "answer": response.choices[0].message.content.strip(),
+            "prompt_tokens": prompt_tokens,
+        }
+    except Exception as exc:
+        logger.warning("Failed to generate recommend reason: %s", exc)
+        return {"answer": "회원님의 관심사와 잘 맞는 카드라서 추천드렸어요!", "prompt_tokens": 0}
+
+
 async def classify_user_intent(
     user_query: str,
     card_context: str,
@@ -166,6 +201,7 @@ async def classify_user_intent(
     seen_card_ids: list,
     chat_session_id: str,
     allow_recommend: bool = True,
+    allow_recommend_reason: bool = True,
 ) -> Dict[str, Any]:
     if allow_recommend:
         paths_ab = """
@@ -207,6 +243,17 @@ async def classify_user_intent(
     Recommendation intents are not available. Go directly to **Path C** and reply to the user's message.
 """
 
+    if allow_recommend_reason:
+        path_d = """### Path D — "Recommendation Reason"
+    Conditions: The user is asking WHY a card was recommended to them — e.g. "왜 추천해줬어?", "이 카드 왜 보여줬어?", "어떤 이유로 추천했어?", "왜 이게 나한테 맞아?".
+    This always takes priority over Path C when Card Context is present and the question is about recommendation reasoning.
+
+    - intent: "recommend_reason"
+    - reply: ""
+    - reason: one sentence explaining that the user is asking for the recommendation rationale."""
+    else:
+        path_d = ""
+
     system_prompt = f"""You are an AI assistant embedded in a platform focused on Korean politics, legislation, and news. Your task is to evaluate the user's recent conversation trajectory and classify it into one of four intents, then produce a structured JSON response.
 
     ### INPUTS PROVIDED
@@ -232,13 +279,15 @@ async def classify_user_intent(
 
     (Note: the "card_inquiry" intent value is reserved for cases where the user is directly asking about the Card Context itself rather than general small-talk or general political interest; treat such cases as part of Path C and set intent to "card_inquiry" instead of "daily_life" when applicable, still following all Path C reply rules.)
 
+    {path_d}
+
     ---
 
     ### OUTPUT RULES (CRITICAL)
     - Choose exactly ONE path/intent. Never mix outputs from different paths.
     - Respond ONLY with valid JSON (no markdown fences, no extra text before or after):
     {{
-    "intent": "<daily_life|card_inquiry|recommend_based_on_user_profile|recommend_based_on_user_query>",
+    "intent": "<daily_life|card_inquiry|recommend_based_on_user_profile|recommend_based_on_user_query|recommend_reason>",
     "reply": "<friendly reply if daily_life or card_inquiry, '현재 관심: ...' if recommend_based_on_user_query, else empty string>",
     "reason": "<one sentence explaining the intent result>"
     }}
