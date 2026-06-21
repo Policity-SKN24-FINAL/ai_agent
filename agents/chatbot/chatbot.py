@@ -68,7 +68,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
                 user_id, card_id, user_query[:60])
 
     # ── Hate / profanity gate ─────────────────────────────────────────────────
+    logger.info("[1/6] Running hate/profanity detection...")
     hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
+    logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
+                hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
     if not hate_result["passed"]:
         logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
         raise ChatBlockedError(
@@ -84,8 +87,11 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         )
 
     # ── Bias gate ─────────────────────────────────────────────────────────────
+    logger.info("[2/6] Running user query bias check...")
     user_bias_result = check_content_bias(user_query, classifier)
-    if user_bias_result.get("is_biased", False):
+    logger.info("[2/6] Bias check result: passed=%s | reason=%s",
+                user_bias_result.get("passed", True), user_bias_result.get("reason"))
+    if not user_bias_result.get("passed", True):
         logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
         raise ChatBlockedError(
             status_code=400,
@@ -104,24 +110,36 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     recent_msg_ids                  = payload.get("recent_msg_ids") or []
     
     # ── Compress history ──────────────────────────────────────────────────────
-    request_summary    = payload.get("request_summary") 
+    logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
+                payload.get("request_summary"), len(chat_history))
+    request_summary    = payload.get("request_summary")
     new_summary = ""
     if request_summary:
         new_summary = await compress_history(chat_history)
+        logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
 
     # ── Fetch card context ────────────────────────────────────────────────────
+    logger.info("[4/6] Fetching card context: card_id=%s", card_id)
     card_context = ""
     if card_id:
         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
         card_context = _build_card_context(card_payload)
         if not card_payload:
-            logger.warning("card_id '%s' not found in Qdrant", card_id)
+            logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
+        else:
+            logger.info("[4/6] Card context built. preview='%s'", card_context[:150])
+    else:
+        logger.info("[4/6] No card_id provided, skipping card context fetch.")
 
     # ── Classify intent ───────────────────────────────────────────────────────
+    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | last_2_user_msgs=%s",
+                (payload.get("user_profile_text") or "")[:100],
+                payload.get("seen_card_ids"),
+                [m.get("content", "")[:60] for m in (([msg for msg in chat_history if msg.get("role") == "user"])[-2:])])
     # Filter the list to only include user messages
     user_messages = [msg for msg in chat_history if msg.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
-    
+
     classification = await classify_user_intent(
         user_query=user_query,
         # chat_summary=payload["chat_summary"],
@@ -135,11 +153,11 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     )
 
     intent       = classification["intent"]
-    reply       = classification["reply"]
-    reason = classification["reason"]
+    reply        = classification["reply"]
+    reason       = classification["reason"]
     total_tokens = classification["prompt_tokens"]
-    logger.info("Intent → '%s'", intent)
-    logger.info("reason → '%s'", reason)
+    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s",
+                intent, reason, (reply or "")[:100], total_tokens)
 
 
     result: Dict[str, Any] = {
@@ -158,17 +176,23 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     # ── Route ─────────────────────────────────────────────────────────────────
     # "intent": "<daily_life|card_inquiry|recommend_based_on_user_profile|recommend_based_on_user_query>",
 
+    logger.info("[6/6] Routing to intent branch: '%s'", intent)
+
     if intent == "daily_life":
+        logger.info("[6/6][daily_life] Using classifier reply directly.")
         result.update({
             "routing":                       "daily_life",
             "answer":                        classification["reply"],
         })
 
     elif intent == "card_inquiry":
+        logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
         # todo: RAG
         extra_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
+        logger.info("[6/6][card_inquiry] extra_context found: %s chars", len(extra_context) if extra_context else 0)
         answer        = None
         for attempt in range(MAX_BIAS_RETRIES + 1):
+            logger.info("[6/6][card_inquiry] Generating answer (attempt %d/%d)...", attempt + 1, MAX_BIAS_RETRIES + 1)
             generation   = await generate_answer_tool(
                 user_query=user_query,
                 context=card_context,
@@ -177,7 +201,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             total_tokens += generation["prompt_tokens"]
             candidate     = generation["answer"]
 
+            logger.info("[6/6][card_inquiry] Answer candidate preview='%s'", (candidate or "")[:150])
             bias_result = check_ai_bias(candidate, _sync_openai_client)
+            logger.info("[6/6][card_inquiry] AI bias check: is_biased=%s | reason=%s",
+                        bias_result.get("is_biased"), bias_result.get("reason"))
             if not bias_result.get("is_biased", False):
                 answer = candidate
                 break
@@ -194,7 +221,8 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             "prompt_tokens": total_tokens,
         })
     elif intent == "recommend_based_on_user_profile":
-        user_profile_text = payload["user_profile_text"] 
+        logger.info("[6/6][recommend_profile] Fetching recommendations by user profile...")
+        user_profile_text = payload["user_profile_text"]
         rec_result  = new_chat_card_recommendations(
             user_profile_text=user_profile_text,
             # seen_card_ids=payload["seen_card_ids"],
@@ -205,8 +233,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         recommendations = rec_result["recommendations"]
         recommended_ids = [r["card_id"] for r in recommendations]
         hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
+        logger.info("[6/6][recommend_profile] Found %d cards: titles='%s'", len(recommendations), hits_titles_combined[:150])
 
         rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
+        logger.info("[6/6][recommend_profile] rec_message preview='%s'", (rec_message or "")[:100])
 
         result.update({
             "routing":                       "recommend",
@@ -214,8 +244,8 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             "message":                       rec_message,
         })
 
-
     elif intent == "recommend_based_on_user_query":
+        logger.info("[6/6][recommend_query] Fetching recommendations by user query...")
         user_profile_text = payload["user_profile_text"]
 
         rec_result = new_chat_card_recommendations(
@@ -228,8 +258,10 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         recommendations = rec_result["recommendations"]
         recommended_ids = [r["card_id"] for r in recommendations]
         hits_titles_combined = ", ".join(r["title"] for r in recommendations if r.get("title"))
+        logger.info("[6/6][recommend_query] Found %d cards: titles='%s'", len(recommendations), hits_titles_combined[:150])
 
         rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined)
+        logger.info("[6/6][recommend_query] rec_message preview='%s'", (rec_message or "")[:100])
 
         result.update({
             "routing":                       "recommend",
@@ -237,8 +269,8 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             "message":                       rec_message,
         })
 
-    else:  
-        print("============================= no intent? =============================")
+    else:
+        logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
 
     # ── Append turn to history ────────────────────────────────────────────────
     chat_history.append({"role": "user",      "content": user_query})
