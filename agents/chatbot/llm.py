@@ -21,12 +21,12 @@ SUMMARY_THRESHOLD = int(os.getenv("SUMMARY_THRESHOLD") or 10)
 openai_client = AsyncOpenAI()
 
 
-async def generate_answer_tool(
+def _build_answer_messages(
     user_query: str,
     context: str,
     extra_context: Optional[str] = None,
     chat_history: Optional[List[Dict]] = None,
-) -> Dict:
+) -> List[Dict]:
     system_content = (
         "You are a helpful political information assistant. "
         "Answer using the card context and policy documents provided. "
@@ -51,7 +51,16 @@ async def generate_answer_tool(
     messages  = [{"role": "system", "content": system_content}]
     messages += valid_history
     messages.append({"role": "user", "content": f"{context_block}\n\nQuestion: {user_query}"})
+    return messages
 
+
+async def generate_answer_tool(
+    user_query: str,
+    context: str,
+    extra_context: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> Dict:
+    messages = _build_answer_messages(user_query, context, extra_context, chat_history)
     response = await openai_client.chat.completions.create(
         model=OPENAI_MODEL,
         messages=messages,
@@ -62,6 +71,27 @@ async def generate_answer_tool(
         "answer":        response.choices[0].message.content.strip(),
         "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
     }
+
+
+async def generate_answer_tool_stream(
+    user_query: str,
+    context: str,
+    extra_context: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+):
+    """Async generator that yields text chunks from the LLM."""
+    messages = _build_answer_messages(user_query, context, extra_context, chat_history)
+    stream = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=1000,
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
 
 
 

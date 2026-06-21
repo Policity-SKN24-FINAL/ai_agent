@@ -17,6 +17,7 @@ from .llm import (
     classify_user_intent,
     compress_history,
     generate_answer_tool,
+    generate_answer_tool_stream,
     generate_clarifying_question,
     generate_recommend_message,
     generate_recommend_reason,
@@ -66,6 +67,7 @@ classifier = BiasClassifier()
 __all__ = [
     "ChatBlockedError",
     "handle_chat_request",
+    "handle_chat_request_stream",
     "new_chat_card_recommendations",
     "generate_recommend_message",
 ]
@@ -399,6 +401,173 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     logger.info("━━━ [handle_chat_request] DONE | routing=%s | tokens=%s | history_len=%d",
                 result.get("routing"), result.get("prompt_tokens"), len(chat_history))
     return result
+
+
+async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None):
+    """
+    Async generator for streaming responses.
+
+    Yields SSE-formatted strings:
+      - data: {"type": "meta", ...}   — metadata before text starts
+      - data: {"type": "chunk", "text": "..."}  — text tokens (card_inquiry only)
+      - data: {"type": "done", ...}   — final metadata (summary, tokens, etc.)
+    """
+    import json as _json
+
+    user_id    = payload["user_id"]
+    user_query = payload["user_query"]
+    card_id    = payload.get("card_id")
+    if card_id is not None:
+        card_id = str(card_id)
+
+    def _sse(obj: dict) -> str:
+        return f"data: {_json.dumps(obj, ensure_ascii=False)}\n\n"
+
+    # ── Hate / profanity gate ─────────────────────────────────────────────────
+    hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
+    if not hate_result["passed"]:
+        raise ChatBlockedError(
+            status_code=400,
+            detail={
+                "error":      "profanity_detected",
+                "status":     "PROFANE",
+                "reason":     hate_result["message"],
+                "censored":   user_query.replace(hate_result["matched"], "*" * len(hate_result["matched"])) if hate_result["matched"] else user_query,
+                "layer":      hate_result["violation_type"],
+                "categories": {hate_result["violation_type"]: True},
+            },
+        )
+
+    llm_profanity_result = await llm_profanity_check(user_query)
+    if not llm_profanity_result["passed"]:
+        matched = llm_profanity_result.get("matched", "")
+        raise ChatBlockedError(
+            status_code=400,
+            detail={
+                "error":      "profanity_detected",
+                "status":     "PROFANE",
+                "reason":     llm_profanity_result["message"],
+                "censored":   user_query.replace(matched, "*" * len(matched)) if matched else user_query,
+                "layer":      "llm_profanity",
+                "categories": {"llm_profanity": True},
+            },
+        )
+
+    chat_session_id = payload.get("chat_session_id") or str(uuid.uuid4())
+    chat_history    = payload.get("chat_history") or []
+    recent_msg_ids  = payload.get("recent_msg_ids") or []
+
+    # ── Compress history ──────────────────────────────────────────────────────
+    new_summary = ""
+    if payload.get("request_summary"):
+        new_summary = await compress_history(chat_history)
+
+    # ── Fetch card context ────────────────────────────────────────────────────
+    card_context = ""
+    card_title   = ""
+    category_id  = None
+    if card_id:
+        card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
+        card_context = _build_card_context(card_payload)
+        card_title   = card_payload.get("title", "")
+        category_id  = card_payload.get("category_id")
+
+    # ── Classify intent ───────────────────────────────────────────────────────
+    user_messages    = [m for m in chat_history if m.get("role") == "user"]
+    last_2_user_msgs = user_messages[-2:]
+    allow_recommend        = _query_signals_recommendation(user_query)
+    allow_recommend_reason = _query_signals_recommend_reason(user_query)
+
+    classification = await classify_user_intent(
+        user_query=user_query,
+        user_profile_text=payload["user_profile_text"],
+        seen_card_ids=payload["seen_card_ids"],
+        chat_session_id=payload["chat_session_id"],
+        last_2_user_msgs=last_2_user_msgs,
+        card_context=card_context,
+        allow_recommend=allow_recommend,
+        allow_recommend_reason=allow_recommend_reason,
+    )
+
+    intent       = classification["intent"]
+    reply        = classification["reply"]
+    reason       = classification["reason"]
+    total_tokens = classification["prompt_tokens"]
+
+    # ── Send metadata before text starts ─────────────────────────────────────
+    yield _sse({
+        "type":            "meta",
+        "routing":         intent,
+        "intent_reason":   reason,
+        "chat_session_id": chat_session_id,
+        "card_id":         card_id,
+    })
+
+    # ── Stream or resolve answer ──────────────────────────────────────────────
+    if intent == "card_inquiry":
+        if not card_context:
+            answer = await generate_clarifying_question(
+                user_query=user_query,
+                user_profile_text=payload.get("user_profile_text") or "",
+            )
+            yield _sse({"type": "chunk", "text": answer})
+        else:
+            extra_context = await search_policy_docs(
+                user_query,
+                card_title=card_title,
+                category_id=category_id,
+                qdrant_client=qdrant_client,
+            )
+            answer_chunks: list[str] = []
+            async for chunk in generate_answer_tool_stream(
+                user_query=user_query,
+                context=card_context,
+                extra_context=extra_context or None,
+            ):
+                answer_chunks.append(chunk)
+                yield _sse({"type": "chunk", "text": chunk})
+            answer = "".join(answer_chunks)
+
+    elif intent == "daily_life":
+        answer = reply
+        yield _sse({"type": "chunk", "text": answer})
+
+    elif intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query"):
+        partial = await _handle_recommend(
+            intent=intent,
+            reply=reply,
+            user_profile_text=payload.get("user_profile_text") or "",
+            seen_card_ids=payload.get("seen_card_ids") or [],
+            qdrant_client=qdrant_client,
+        )
+        yield _sse({"type": "recommend", **partial})
+        answer = partial.get("message", "")
+
+    elif intent == "recommend_reason":
+        generation = await generate_recommend_reason(
+            user_profile_text=payload.get("user_profile_text") or "",
+            card_context=card_context,
+        )
+        total_tokens += generation["prompt_tokens"]
+        answer = generation["answer"]
+        yield _sse({"type": "chunk", "text": answer})
+
+    else:
+        answer = reply or ""
+        if answer:
+            yield _sse({"type": "chunk", "text": answer})
+
+    # ── Done event with final metadata ────────────────────────────────────────
+    chat_history.append({"role": "user",      "content": user_query})
+    chat_history.append({"role": "assistant", "content": answer})
+
+    yield _sse({
+        "type":           "done",
+        "new_summary":    new_summary,
+        "recent_msg_ids": recent_msg_ids,
+        "prompt_tokens":  total_tokens,
+        "foul_count":     payload.get("foul_count", 0),
+    })
 
 
 

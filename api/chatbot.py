@@ -11,6 +11,7 @@ import logging
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agents.chatbot.chatbot import (
@@ -18,6 +19,7 @@ from agents.chatbot.chatbot import (
     # _generate_recommend_message,
     generate_recommend_message,
     handle_chat_request,
+    handle_chat_request_stream,
     new_chat_card_recommendations,
 )
 
@@ -138,6 +140,37 @@ async def send_message(body: ChatRequest):
     except Exception as e:
         logger.exception("챗봇 응답 오류")
         raise HTTPException(status_code=500, detail=str(e))
+
+########################################################################
+@router.post("/message/stream", summary="챗봇 메시지 전송 (스트리밍)")
+async def send_message_stream(body: ChatRequest):
+    """
+    SSE streaming variant of /chat/message.
+
+    Each event is `data: <JSON>\\n\\n` with one of:
+      - {"type": "meta", "routing": ..., "chat_session_id": ..., ...}
+      - {"type": "chunk", "text": "..."}
+      - {"type": "recommend", "routing": "recommend", "recommendations": [...], "message": "..."}
+      - {"type": "done", "new_summary": ..., "prompt_tokens": ..., "foul_count": ...}
+    """
+    async def _generate():
+        try:
+            async for chunk in handle_chat_request_stream(
+                body.model_dump(), qdrant_client=_get_qdrant_client()
+            ):
+                yield chunk
+        except ChatBlockedError as e:
+            import json
+            detail = dict(e.detail)
+            detail["foul_count"] = body.foul_count + 1
+            yield f"data: {json.dumps({'type': 'error', **detail}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            import json
+            logger.exception("챗봇 스트리밍 오류")
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_generate(), media_type="text/event-stream")
+
 
 ########################################################################
 @router.post("/recommendations", response_model=RecommendationResponse, summary="첫 채팅 카드 추천")
