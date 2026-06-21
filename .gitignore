@@ -62,6 +62,7 @@ embed_cache/
 *.embed_done
 setup_yellow_envelope.py
 upload_yellow_envelope.py
+upload_hate_collection.py
 
 # ── AWS  ──────────────────────────────────────────────────
 policity-aiagent.pem
