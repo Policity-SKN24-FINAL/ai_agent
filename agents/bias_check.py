@@ -149,7 +149,9 @@ class BiasClassifier:
             self.np    = np
             self.device    = "cuda" if torch.cuda.is_available() else "cpu"
             self.tokenizer = PreTrainedTokenizerFast.from_pretrained(model_dir)
-            self.model     = AutoModelForSequenceClassification.from_pretrained(model_dir)
+            self.model     = AutoModelForSequenceClassification.from_pretrained(
+                model_dir, use_safetensors=True
+            )
             self.model.eval()
             self.model.to(self.device)
             self.max_length = max_length

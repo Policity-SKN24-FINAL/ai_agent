@@ -113,41 +113,17 @@ async def generate_policy_card(
         related_articles = [a.model_dump() for a in req.related_articles],
         related_laws     = req.related_laws,
         card_type        = "POLICY",
-        save             = True,
+        save             = False,
     )
 
     if not result:
         raise HTTPException(status_code=422, detail="카드 생성 실패 (편향 감지 또는 데이터 부족)")
 
     return CardResponse(
-        card_type = "POLICY",
-        qdrant_id = str(result.get("card_id")),
-        title     = result.get("title", ""),
-        intro     = result.get("intro", ""),
-        tabs      = result.get("tabs", {}),
-    )
-
-
-@router.post("/generate/bill", response_model=CardResponse)
-async def generate_bill_card(
-    req:           BillCardRequest,
-    openai_client: OpenAI       = Depends(lambda: OpenAI(api_key=OPENAI_API_KEY)),
-    qdrant_client: QdrantClient = Depends(get_client),
-):
-    gen    = PolicyCardGenerator(qdrant_client=qdrant_client, openai_client=openai_client)
-    result = gen.run(
-        source           = req.source.model_dump(),
-        related_articles = [a.model_dump() for a in req.related_articles],
-        card_type        = "BILL",
-        save             = True,
-    )
-
-    if not result:
-        raise HTTPException(status_code=422, detail="카드 생성 실패 (편향 감지 또는 데이터 부족)")
-
-    return CardResponse(
-        card_type = "BILL",
-        qdrant_id = result.get("card_id"),
-        title     = result.get("title", ""),
-        tabs      = result.get("tabs", {}),
+        card_type    = "POLICY",
+        qdrant_id    = str(result.get("card_id")) if result.get("card_id") else None,
+        title        = result.get("title", ""),
+        intro        = result.get("intro", ""),
+        debate_topic = result.get("debate_topic", ""),
+        tabs         = result.get("tabs", {}),
     )
