@@ -279,9 +279,10 @@ def make_nodes(
         if not result["passed"]:
             logger.info(f"[사용자 입력 거부] type={result['violation_type']}")
             return {
-                "user_input_valid":   False,
-                "user_input_warning": result["message"],
-                "user_input":         None,
+                "user_input_valid":     False,
+                "user_input_warning":   result["message"],
+                "user_input_violation": result["violation_type"],
+                "user_input":           None,
             }
 
         msg_type = _get_msg_type(state)
