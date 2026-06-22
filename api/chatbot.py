@@ -100,7 +100,7 @@ class RecommendationRequest(BaseModel):
     user_id: int
     user_profile_text: str
     seen_card_ids: list[int] = []
-    top_k: int = 5
+    top_k: int = 3
 
 
 class CardHit(BaseModel):
@@ -187,7 +187,7 @@ async def recommend_cards(body: RecommendationRequest):
         raw = new_chat_card_recommendations(
             user_profile_text=body.user_profile_text,
             seen_card_ids=body.seen_card_ids,
-            top_k=body.top_k,
+            top_k=3,
             qdrant_client=_get_qdrant_client(),
         )
 
