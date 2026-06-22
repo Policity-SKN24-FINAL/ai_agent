@@ -331,7 +331,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     user_messages = [msg for msg in chat_history if msg.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
 
-    allow_recommend = _query_signals_recommendation(user_query)
+    allow_recommend = _query_signals_recommendation(user_query) or len(last_2_user_msgs) >= 2
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
     if not allow_recommend:
         logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
@@ -423,12 +423,19 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     if card_id is not None:
         card_id = str(card_id)
 
+    logger.info("━━━ [handle_chat_request_stream] START | user_id=%s | card_id=%s | query='%s'",
+                user_id, card_id, user_query[:60])
+
     def _sse(obj: dict) -> str:
         return f"data: {_json.dumps(obj, ensure_ascii=False)}\n\n"
 
     # ── Hate / profanity gate ─────────────────────────────────────────────────
+    logger.info("[1/6] Running hate/profanity detection...")
     hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
+    logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
+                hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
     if not hate_result["passed"]:
+        logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
         raise ChatBlockedError(
             status_code=400,
             detail={
@@ -441,9 +448,13 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             },
         )
 
+    logger.info("[1b/6] Running LLM profanity check...")
     llm_profanity_result = await llm_profanity_check(user_query)
+    logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
+                llm_profanity_result["passed"], llm_profanity_result.get("matched"))
     if not llm_profanity_result["passed"]:
         matched = llm_profanity_result.get("matched", "")
+        logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
         raise ChatBlockedError(
             status_code=400,
             detail={
@@ -461,11 +472,15 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     recent_msg_ids  = payload.get("recent_msg_ids") or []
 
     # ── Compress history ──────────────────────────────────────────────────────
+    logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
+                payload.get("request_summary"), len(chat_history))
     new_summary = ""
     if payload.get("request_summary"):
         new_summary = await compress_history(chat_history)
+        logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
 
     # ── Fetch card context ────────────────────────────────────────────────────
+    logger.info("[4/6] Fetching card context: card_id=%s", card_id)
     card_context = ""
     card_title   = ""
     category_id  = None
@@ -474,12 +489,27 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         card_context = _build_card_context(card_payload)
         card_title   = card_payload.get("title", "")
         category_id  = card_payload.get("category_id")
+        if not card_payload:
+            logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
+        else:
+            logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
+                        card_title, category_id, card_context[:120])
+    else:
+        logger.info("[4/6] No card_id provided, skipping card context fetch.")
 
     # ── Classify intent ───────────────────────────────────────────────────────
+    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | last_2_user_msgs=%s",
+                (payload.get("user_profile_text") or "")[:100],
+                payload.get("seen_card_ids"),
+                [m.get("content", "")[:60] for m in (([msg for msg in chat_history if msg.get("role") == "user"])[-2:])])
     user_messages    = [m for m in chat_history if m.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
-    allow_recommend        = _query_signals_recommendation(user_query)
+    allow_recommend        = _query_signals_recommendation(user_query) or len(last_2_user_msgs) >= 2
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
+    if not allow_recommend:
+        logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
+    if not allow_recommend_reason:
+        logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
 
     classification = await classify_user_intent(
         user_query=user_query,
@@ -496,6 +526,10 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     reply        = classification["reply"]
     reason       = classification["reason"]
     total_tokens = classification["prompt_tokens"]
+
+    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s",
+                intent, reason, (reply or "")[:100], total_tokens)
+    logger.info("[6/6] Routing to intent branch: '%s'", intent)
 
     # ── Send metadata before text starts ─────────────────────────────────────
     yield _sse({
@@ -564,6 +598,9 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     # ── Done event with final metadata ────────────────────────────────────────
     chat_history.append({"role": "user",      "content": user_query})
     chat_history.append({"role": "assistant", "content": answer})
+
+    logger.info("━━━ [handle_chat_request_stream] DONE | routing=%s | tokens=%s | history_len=%d",
+                intent, total_tokens, len(chat_history))
 
     yield _sse({
         "type":           "done",

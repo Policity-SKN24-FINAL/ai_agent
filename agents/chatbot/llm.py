@@ -251,41 +251,44 @@ async def classify_user_intent(
 ) -> Dict[str, Any]:
     if allow_recommend:
         paths_ab = """
-    ### STEP 1 — Classify the conversation trajectory
-    Look at ALL THREE user inputs together (Last 2 Messages + Current Message) and decide:
+    ### MANDATORY FIRST CHECK — Count casual messages
+    Before anything else, evaluate each of the 3 user messages (Last 2 + Current) independently:
 
-    Is this trajectory, AS A WHOLE, casual small-talk / daily-life chatting / personal greetings — i.e. NOT substantively about Korean politics, legislatures, bills, elections, or hot news topics, and largely unrelated to the `Card Context`?
+    A message is "casual" if it is purely personal small-talk with no policy relevance — e.g. food preferences, hobbies, personal feelings, greetings, or entertainment.
 
-    - If NO (the trajectory is already substantively about politics/news/legislation, or directly engages with the Card Context) → go to **Path C**.
-    - If YES (all 3 messages — Last 2 + Current — are casual small-talk/life-talk relative to Card Context) → go to **STEP 2**.
+    A message is "policy-adjacent" (NOT casual) if it touches any of the following, even as a complaint or passing remark:
+    - Korean politics, legislation, bills, elections, political parties, or politicians
+    - Economic hardship topics: 물가 (prices/inflation), 월세/전세/부동산 (rent/housing), 취업/실업 (employment), 금리 (interest rates), 세금 (taxes), 생활비 (cost of living)
+    - Social issues: 교육 (education policy), 복지 (welfare), 의료 (healthcare), 환경 (environment), 청년 문제 (youth issues)
+    - News events or any topic that a government policy card could address
 
-    ### STEP 2 — Check the Current User Message specifically
-    Given that the Last 2 Messages are casual small-talk, check whether the CURRENT user message (user_query) ALONE shows any genuine relevance toward Korean politics, legislatures, bills, elections, or hot news topics (even a brief mention, a passing question, or a topic shift counts).
+    Count how many of the 3 messages are casual (not policy-adjacent).
 
-    - If the current message has NO such relevance (it's just more small-talk/life-talk, consistent with the prior 2 messages — i.e. all 3 of the 3 messages are casual) → go to **Path A**.
-    - If the current message DOES show such relevance (so only the Last 2 Messages are casual, not the current one — i.e. less than 3 of the 3 messages are casual) → go to **Path B**.
+    - If ALL 3 are casual → **Path A** (do not read further, output Path A immediately).
+    - If the Last 2 are casual BUT the Current message is policy-adjacent → **Path B**.
+    - Otherwise → continue to Path C or Path D below.
 
     ---
 
     ### Path A — "Profile Recommendation"
-    Conditions: ALL 3 messages (Last 2 + Current) are casual small-talk/life-talk with little relevance to Card Context, and to Korean politics/legislation/news.
+    Trigger: ALL 3 messages (Last 2 + Current) are casual. This check is absolute — if all 3 are casual, always choose Path A regardless of Card Context.
 
     - intent: "recommend_based_on_user_profile"
     - reply: ""
-    - reason: one sentence explaining why all 3 messages were judged casual/irrelevant.
+    - reason: one sentence confirming all 3 messages were casual small-talk with no policy relevance.
 
     ### Path B — "Interest Extraction"
-    Conditions: the Last 2 Messages are casual small-talk/life-talk, BUT the current user message (user_query) shows relevance to Korean politics, legislatures, bills, elections, or hot news topics. (Fewer than 3 of the 3 messages are casual.)
+    Trigger: Last 2 messages are casual, AND the Current message is policy-adjacent.
 
-    Action: Extract the key topic(s), intent, or interest signaled by the current user message — concise keywords or short phrases, in Korean, capturing what the user seems interested in (e.g. specific bill, party, policy area, event, person, or general theme).
+    Action: Extract the key topic(s) from the current message as concise Korean keywords.
 
     - intent: "recommend_based_on_user_query"
-    - reply: "현재 관심: {extracted keywords/intent}"  ← insert the extracted keywords/intent here, nothing else added.
-    - reason: one sentence explaining what was extracted and why.
+    - reply: "현재 관심: {extracted keywords}"
+    - reason: one sentence explaining what policy-adjacent topic was extracted.
 """
     else:
         paths_ab = """
-    ### STEP 1 — Classify the conversation trajectory
+    ### MANDATORY FIRST CHECK
     Recommendation intents are not available. Go directly to **Path C** and reply to the user's message.
 """
 
@@ -309,7 +312,7 @@ async def classify_user_intent(
 {paths_ab}
 
     ### Path C — "Conversational Reply"
-    Conditions: Path A and Path B do not apply — i.e. fewer than 3 of the 3 messages (Last 2 + Current) are casual, meaning the conversation is already substantively engaging with politics/news/legislation or the Card Context (not just casual small-talk).
+    Conditions: Fewer than 3 of the 3 messages are casual — i.e. the current message OR at least one of the Last 2 messages is policy-adjacent. Only reach this path if Path A and Path B do not apply.
 
     Action: Reply naturally to the Current User Message.
 
@@ -321,7 +324,7 @@ async def classify_user_intent(
 
     - intent: "daily_life"
     - reply: "<the natural Korean conversational reply>"
-    - reason: one sentence explaining why this counts as substantive/conversational engagement.
+    - reason: one sentence explaining which message(s) were policy-adjacent.
 
     (Note: the "card_inquiry" intent value is reserved for cases where the user is directly asking about the Card Context itself rather than general small-talk or general political interest; treat such cases as part of Path C and set intent to "card_inquiry" instead of "daily_life" when applicable, still following all Path C reply rules.)
 
