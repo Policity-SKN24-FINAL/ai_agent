@@ -87,17 +87,19 @@ def new_chat_card_recommendations(
     # Fetch extra candidates so reranker has room to work (#9)
     candidates_k = top_k * 2
 
+    search_filter = (
+        Filter(
+            must_not=[
+                FieldCondition(key="card_id", match=MatchAny(any=seen_card_ids))
+            ]
+        )
+        if seen_card_ids
+        else None
+    )
     hits = qdrant_client.search(
         collection_name="policity_cards",
         query_vector=query_vector,
-        query_filter=Filter(
-            must_not=[
-                FieldCondition(
-                    key="card_id",
-                    match=MatchAny(any=seen_card_ids or [])
-                )
-            ]
-        ),
+        query_filter=search_filter,
         limit=candidates_k,
         with_payload=True,
     )
