@@ -74,6 +74,7 @@ class DebateState(TypedDict):
     user_input: Optional[str]                                         # 사용자가 입력한 텍스트
     user_input_valid: Optional[bool]                                  # 유효성 검사 결과
     user_input_warning: Optional[str]                                 # 경고/안내 문구
+    user_input_violation: Optional[str]                               # 위반 유형 (profanity/off_topic 등)
     user_action: Optional[Literal["question", "extra", "next"]]      # 라운드 종료 후 선택
     question_target: Optional[Literal["pro", "con"]]                  # 질문 대상 에이전트
 
@@ -117,6 +118,7 @@ def make_initial_state(
         user_input=None,
         user_input_valid=None,
         user_input_warning=None,
+        user_input_violation=None,
         user_action=None,
         question_target=None,
         last_speech_time_ms=0,

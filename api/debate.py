@@ -229,7 +229,11 @@ async def _cmd_question(session_id: int, req: DebateCommand):
     )
     if not filter_result["passed"]:
         logger.info(f"질문 필터 차단 (session={session_id}): {filter_result.get('violation_type')}")
-        return {"error": filter_result["message"]}
+        return {
+            "error":          "profanity_detected",
+            "message":        filter_result["message"],
+            "violation_type": filter_result.get("violation_type", ""),
+        }
 
     # 질문 대상 에이전트 선택
     if req.question_target == "pro":
@@ -362,7 +366,10 @@ async def stream_session(session_id: int):
                     # 사용자 입력 경고
                     warning = node_output.get("user_input_warning")
                     if warning:
-                        yield _make_sse("warning", {"message": warning})
+                        yield _make_sse("warning", {
+                            "message":        warning,
+                            "violation_type": node_output.get("user_input_violation", ""),
+                        })
 
         except Exception as e:
             logger.error(f"스트리밍 오류 (session={session_id}): {e}")
