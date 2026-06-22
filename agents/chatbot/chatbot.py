@@ -95,6 +95,7 @@ async def _handle_card_inquiry(
     user_profile_text: str,
     total_tokens: int,
     qdrant_client,
+    chat_history: Optional[list] = None,
     **_,
 ) -> Dict[str, Any]:
     if not card_context:
@@ -121,6 +122,7 @@ async def _handle_card_inquiry(
             user_query=user_query,
             context=card_context,
             extra_context=extra_context or None,
+            chat_history=chat_history,
         )
         total_tokens += generation["prompt_tokens"]
         candidate = generation["answer"]
@@ -377,6 +379,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
             seen_card_ids=payload.get("seen_card_ids") or [],
             total_tokens=total_tokens,
             qdrant_client=qdrant_client,
+            chat_history=chat_history,
         )
 
     result: Dict[str, Any] = {
@@ -523,6 +526,7 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
                 user_query=user_query,
                 context=card_context,
                 extra_context=extra_context or None,
+                chat_history=chat_history,
             ):
                 answer_chunks.append(chunk)
                 yield _sse({"type": "chunk", "text": chunk})
