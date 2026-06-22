@@ -28,6 +28,7 @@ from .prompts import (
     CORE_SUPERVISOR_PROMPT,
     PROS_PROMPT, PROS_SUPERVISOR_PROMPT,
     CONS_PROMPT, CONS_SUPERVISOR_PROMPT,
+    DEBATE_TOPIC_PROMPT,
 )
 from .tools import web_search
 from agents.bias_check import BiasClassifier, check_content_bias, check_ai_bias
@@ -518,6 +519,45 @@ class NodeManager:
         }
 
     # ══════════════════════════════════════════════════════════════════════════
+    # 토론 주제 생성
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def generate_debate_topic_node(self, state: PolicyCardState) -> Dict:
+        """찬성/반대 논거에서 A vs B 형식의 보편적 토론 주제 생성."""
+        card_data = state.get("card_data", {})
+        if not card_data:
+            return {"debate_topic": ""}
+
+        opinion = card_data.get("tabs", {}).get("OPINION", [])
+        pro_argument = next((p["argument"] for p in opinion if p.get("stance") == "찬성"), "")
+        con_argument = next((p["argument"] for p in opinion if p.get("stance") == "반대"), "")
+
+        if not pro_argument or not con_argument:
+            logger.warning("[debate_topic] PRO/CON argument 없음 → debate_topic 생략")
+            return {"debate_topic": ""}
+
+        policy_facts_str = json.dumps(
+            state.get("policy_facts", {}), ensure_ascii=False, indent=2
+        )
+        try:
+            topic = llm(
+                [{"role": "user", "content": DEBATE_TOPIC_PROMPT.format(
+                    policy_facts=policy_facts_str,
+                    pro_argument=pro_argument,
+                    con_argument=con_argument,
+                )}],
+                self.client, model=LLM_MODEL, max_tokens=150, json_mode=False,
+            )
+            topic = (topic or "").strip().strip('"').strip("'")
+            logger.info(f"[debate_topic] '{topic}'")
+            # card_data에도 반영
+            updated_card_data = {**card_data, "debate_topic": topic}
+            return {"debate_topic": topic, "card_data": updated_card_data}
+        except Exception as e:
+            logger.warning(f"[debate_topic] 생성 실패: {e}")
+            return {"debate_topic": ""}
+
+    # ══════════════════════════════════════════════════════════════════════════
     # assemble — 뉴스 카드와 동일한 구조로 통일
     # ══════════════════════════════════════════════════════════════════════════
 
@@ -565,9 +605,10 @@ class NodeManager:
 
         return {
             "card_data": {
-                "title": title,
-                "intro": intro,
-                "tabs":  tabs,
+                "title":       title,
+                "intro":       intro,
+                "debate_topic": "",   # generate_debate_topic 노드에서 채워짐
+                "tabs":        tabs,
             }
         }
 
