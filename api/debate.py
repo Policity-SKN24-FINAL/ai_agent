@@ -319,6 +319,7 @@ async def stream_session(session_id: int):
                     "current_stage":     s.get("current_stage"),
                     "current_round":     s.get("current_round"),
                     "current_speaker":   s.get("current_speaker"),
+                    "user_stance":       s.get("user_stance"),   # 이어하기 시 stance 복원용 (AI vs USER)
                     "next_node":         list(init_snapshot.next) if init_snapshot.next else [],
                     "messages":          s.get("messages", []),
                 })
