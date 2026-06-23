@@ -319,6 +319,7 @@ async def stream_session(session_id: int):
                     "current_stage":     s.get("current_stage"),
                     "current_round":     s.get("current_round"),
                     "current_speaker":   s.get("current_speaker"),
+                    "user_stance":       s.get("user_stance"),   # 이어하기 시 stance 복원용 (AI vs USER)
                     "next_node":         list(init_snapshot.next) if init_snapshot.next else [],
                     "messages":          s.get("messages", []),
                 })
@@ -409,12 +410,26 @@ async def stream_session(session_id: int):
                 else:
                     extra_used = 0
 
+                # PHASE 3: 입장제시 게이트 판정
+                # position_con_done=True 이고 아직 라운드 발언(argument 등)이 없으면 입장제시 직후
+                all_messages = current_state.get("messages", [])
+                has_round_speech = any(
+                    m.get("msg_type") in ("argument", "rebuttal", "response",
+                                          "extra_rebuttal", "extra_response")
+                    for m in all_messages
+                )
+                is_position_gate = (
+                    current_state.get("position_con_done") and not has_round_speech
+                )
+                gate = "position_done" if is_position_gate else ""
+
                 yield _make_sse("waiting", {
                     "wait_type":        wait_type,
                     "current_stage":    stage,
                     "current_round":    current_state.get("current_round", 1),
                     "extra_available":  extra_used < 2,   # MAX_EXTRA_ROUNDS = 2
                     "extra_remaining":  max(0, 2 - extra_used),
+                    "gate":             gate,
                 })
         except Exception as e:
             logger.warning(f"상태 조회 실패: {e}")

@@ -219,21 +219,28 @@ def make_nodes(
         round_      = state["current_round"]
         mode        = state["mode"]
         user_stance = state.get("user_stance")
+        difficulty  = state.get("difficulty", "easy")
         updates: dict = {}
 
         if stage == "position":
             speaker = state["current_speaker"]
-            if speaker == "pro":
+            # PHASE 2: hard + ai_vs_user 여부 플래그
+            is_hard_user = (mode == "ai_vs_user" and difficulty == "hard")
+
+            # 찬성 입장 완료 조건:
+            #   - AI pro가 발언했거나
+            #   - user가 pro 입장으로 직접 작성했을 때 (hard + stance=pro)
+            if speaker == "pro" or (speaker == "user" and user_stance == "pro"):
                 updates["position_pro_done"] = True
-                updates["current_speaker"]   = "con"
-            else:
-                updates["position_con_done"] = True
-                updates["current_stage"]     = "pro_round"
-                updates["current_round"]     = 1
-                updates["current_turn_step"] = "argument"
-                updates["current_speaker"]   = (
-                    "user" if mode == "ai_vs_user" and user_stance == "pro" else "pro"
+                # 다음 발언자 결정: 반대가 유저(hard+con)면 user, 아니면 AI con
+                updates["current_speaker"] = (
+                    "user" if (is_hard_user and user_stance == "con") else "con"
                 )
+            else:
+                # 반대 입장 완료 → PHASE 3: 바로 pro_round 가지 않고 user_choice 게이트로
+                # (pro_round 시작은 user_choice_node 'next'에서)
+                updates["position_con_done"] = True
+                updates["current_stage"]     = "user_choice"
             return updates
 
         if stage in ("pro_round", "con_round"):
@@ -315,6 +322,23 @@ def make_nodes(
         last_stage = _infer_last_round_stage(state)
 
         if action == "next":
+            # PHASE 3: 입장제시 직후(라운드 발언 없음) → 찬성세부주장 시작
+            has_round_speech = any(
+                m["msg_type"] in ("argument", "rebuttal", "response",
+                                  "extra_rebuttal", "extra_response")
+                for m in state.get("messages", [])
+            )
+            if state.get("position_con_done") and not has_round_speech:
+                _mode = state.get("mode", "ai_vs_ai")
+                _us   = state.get("user_stance")
+                return {
+                    "current_stage":     "pro_round",
+                    "current_round":     1,
+                    "current_turn_step": "argument",
+                    "current_speaker":   "user" if (_mode == "ai_vs_user" and _us == "pro") else "pro",
+                    "user_action":       None,
+                }
+
             current_round = state.get("current_round", 1)
             mode          = state.get("mode", "ai_vs_ai")
             user_stance   = state.get("user_stance")
