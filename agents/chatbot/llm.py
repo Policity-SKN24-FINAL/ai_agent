@@ -132,9 +132,9 @@ async def generate_recommend_message(
     user_profile_text: str,
     card_titles: str,
     card_summaries: Optional[List[Dict]] = None,
+    chat_summary: Optional[str] = None,
 ) -> str:
-    """Generate a short, friendly intro message for card recommendations (#7: uses content snippets for richer context)."""
-    # Build a richer card description block when content snippets are available
+    """Generate a short, friendly intro message for card recommendations."""
     if card_summaries:
         card_block = "\n".join(
             f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
@@ -144,6 +144,10 @@ async def generate_recommend_message(
     else:
         card_block = card_titles
 
+    conversation_context = (
+        f"Recent conversation summary: {chat_summary}\n\n" if chat_summary else ""
+    )
+
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -151,26 +155,78 @@ async def generate_recommend_message(
                 {
                     "role": "system",
                     "content": (
-                        "You are a friendly political information assistant. "
-                        "Write ONE short, friendly sentence in Korean introducing card recommendations. "
-                        "Crucially, you MUST briefly state WHY these cards are being recommended based on the user's interests. "
-                        "Examples: '환경 정책에 관심이 많으셔서 이 카드들을 추천해 드려요!', '청년 지원금에 대해 알아보고 계시니, 이 내용이 도움이 될 거예요.' "
-                        "Do not list the card titles in the response. "
-                        "Always respond in Korean only. Reply with ONLY the sentence, no quotes."
+                        "You are a friendly Korean policy information assistant. "
+                        "Your job: write ONE short, friendly sentence in Korean that introduces a set of recommended policy cards.\n\n"
+                        "Rules:\n"
+                        "1. First, identify which part of the user's interests (and recent conversation, if provided) each card actually connects to.\n"
+                        "2. Write a sentence that honestly summarizes the REAL reasons ALL the cards were recommended — "
+                        "if the cards cover different topics, reflect that breadth rather than picking just one theme.\n"
+                        "3. Do NOT state a single interest as the reason if only some cards match it.\n"
+                        "4. If a recent conversation summary is provided, use it to make the reason more specific and personal.\n"
+                        "5. Do not list card titles in the response.\n"
+                        "6. Always respond in Korean only. Reply with ONLY the sentence, no quotes.\n\n"
+                        "Example (cards span job support AND housing AND scholarship): "
+                        "'취업 준비와 생활 지원에 도움이 될 카드들을 골라봤어요 — 취업부터 신혼 정착, 장학금까지 다양하게 담았어요!'"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"User Interests: {user_profile_text}\nRecommended Cards:\n{card_block}"
+                    "content": (
+                        f"User Interests: {user_profile_text}\n\n"
+                        f"{conversation_context}"
+                        f"Recommended Cards (with their actual content):\n{card_block}\n\n"
+                        "For each card, identify which of the user's interests or recent conversation topics it actually connects to, "
+                        "then write ONE sentence that covers all cards honestly."
+                    ),
                 },
             ],
             temperature=0.7,
-            max_tokens=80,
+            max_tokens=100,
         )
         return response.choices[0].message.content.strip()
     except Exception as exc:
         logger.warning("Failed to generate recommend message: %s", exc)
         return "회원님의 관심사에 맞춘 추천 카드입니다. 이런 카드는 어떤가요?"
+
+
+async def check_message_card_consistency(
+    message: str,
+    card_summaries: List[Dict],
+) -> bool:
+    """LLM check: does the generated message accurately reflect the recommended cards?
+    Returns True if consistent, False if a mismatch is detected. Errors default to True."""
+    card_block = "\n".join(
+        f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
+        for s in card_summaries
+        if s.get("title")
+    )
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a quality checker for a Korean policy recommendation chatbot. "
+                        "You will be given a short Korean intro message and a list of recommended policy cards. "
+                        "Check whether the topic or interest category mentioned in the message (e.g. '일자리', '청년', '환경') "
+                        "is genuinely relevant to the cards listed. "
+                        "Reply with ONLY 'YES' if the message accurately reflects the cards, or 'NO' if it does not."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Message: {message}\n\nCards:\n{card_block}",
+                },
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        return verdict == "YES"
+    except Exception as exc:
+        logger.warning("Consistency check failed (defaulting to OK): %s", exc)
+        return True
 
 
 async def generate_clarifying_question(user_query: str, user_profile_text: str) -> str:
@@ -251,41 +307,44 @@ async def classify_user_intent(
 ) -> Dict[str, Any]:
     if allow_recommend:
         paths_ab = """
-    ### STEP 1 — Classify the conversation trajectory
-    Look at ALL THREE user inputs together (Last 2 Messages + Current Message) and decide:
+    ### MANDATORY FIRST CHECK — Count casual messages
+    Before anything else, evaluate each of the 3 user messages (Last 2 + Current) independently:
 
-    Is this trajectory, AS A WHOLE, casual small-talk / daily-life chatting / personal greetings — i.e. NOT substantively about Korean politics, legislatures, bills, elections, or hot news topics, and largely unrelated to the `Card Context`?
+    A message is "casual" if it is purely personal small-talk with no policy relevance — e.g. food preferences, hobbies, personal feelings, greetings, or entertainment.
 
-    - If NO (the trajectory is already substantively about politics/news/legislation, or directly engages with the Card Context) → go to **Path C**.
-    - If YES (all 3 messages — Last 2 + Current — are casual small-talk/life-talk relative to Card Context) → go to **STEP 2**.
+    A message is "policy-adjacent" (NOT casual) if it touches any of the following, even as a complaint or passing remark:
+    - Korean politics, legislation, bills, elections, political parties, or politicians
+    - Economic hardship topics: 물가 (prices/inflation), 월세/전세/부동산 (rent/housing), 취업/실업 (employment), 금리 (interest rates), 세금 (taxes), 생활비 (cost of living)
+    - Social issues: 교육 (education policy), 복지 (welfare), 의료 (healthcare), 환경 (environment), 청년 문제 (youth issues)
+    - News events or any topic that a government policy card could address
 
-    ### STEP 2 — Check the Current User Message specifically
-    Given that the Last 2 Messages are casual small-talk, check whether the CURRENT user message (user_query) ALONE shows any genuine relevance toward Korean politics, legislatures, bills, elections, or hot news topics (even a brief mention, a passing question, or a topic shift counts).
+    Count how many of the 3 messages are casual (not policy-adjacent).
 
-    - If the current message has NO such relevance (it's just more small-talk/life-talk, consistent with the prior 2 messages — i.e. all 3 of the 3 messages are casual) → go to **Path A**.
-    - If the current message DOES show such relevance (so only the Last 2 Messages are casual, not the current one — i.e. less than 3 of the 3 messages are casual) → go to **Path B**.
+    - If ALL 3 are casual → **Path A** (do not read further, output Path A immediately).
+    - If the Last 2 are casual BUT the Current message is policy-adjacent → **Path B**.
+    - Otherwise → continue to Path C or Path D below.
 
     ---
 
     ### Path A — "Profile Recommendation"
-    Conditions: ALL 3 messages (Last 2 + Current) are casual small-talk/life-talk with little relevance to Card Context, and to Korean politics/legislation/news.
+    Trigger: ALL 3 messages (Last 2 + Current) are casual. This check is absolute — if all 3 are casual, always choose Path A regardless of Card Context.
 
     - intent: "recommend_based_on_user_profile"
     - reply: ""
-    - reason: one sentence explaining why all 3 messages were judged casual/irrelevant.
+    - reason: one sentence confirming all 3 messages were casual small-talk with no policy relevance.
 
     ### Path B — "Interest Extraction"
-    Conditions: the Last 2 Messages are casual small-talk/life-talk, BUT the current user message (user_query) shows relevance to Korean politics, legislatures, bills, elections, or hot news topics. (Fewer than 3 of the 3 messages are casual.)
+    Trigger: Last 2 messages are casual, AND the Current message is policy-adjacent.
 
-    Action: Extract the key topic(s), intent, or interest signaled by the current user message — concise keywords or short phrases, in Korean, capturing what the user seems interested in (e.g. specific bill, party, policy area, event, person, or general theme).
+    Action: Extract the key topic(s) from the current message as concise Korean keywords.
 
     - intent: "recommend_based_on_user_query"
-    - reply: "현재 관심: {extracted keywords/intent}"  ← insert the extracted keywords/intent here, nothing else added.
-    - reason: one sentence explaining what was extracted and why.
+    - reply: "현재 관심: {extracted keywords}"
+    - reason: one sentence explaining what policy-adjacent topic was extracted.
 """
     else:
         paths_ab = """
-    ### STEP 1 — Classify the conversation trajectory
+    ### MANDATORY FIRST CHECK
     Recommendation intents are not available. Go directly to **Path C** and reply to the user's message.
 """
 
@@ -309,7 +368,7 @@ async def classify_user_intent(
 {paths_ab}
 
     ### Path C — "Conversational Reply"
-    Conditions: Path A and Path B do not apply — i.e. fewer than 3 of the 3 messages (Last 2 + Current) are casual, meaning the conversation is already substantively engaging with politics/news/legislation or the Card Context (not just casual small-talk).
+    Conditions: Fewer than 3 of the 3 messages are casual — i.e. the current message OR at least one of the Last 2 messages is policy-adjacent. Only reach this path if Path A and Path B do not apply.
 
     Action: Reply naturally to the Current User Message.
 
@@ -321,7 +380,7 @@ async def classify_user_intent(
 
     - intent: "daily_life"
     - reply: "<the natural Korean conversational reply>"
-    - reason: one sentence explaining why this counts as substantive/conversational engagement.
+    - reason: one sentence explaining which message(s) were policy-adjacent.
 
     (Note: the "card_inquiry" intent value is reserved for cases where the user is directly asking about the Card Context itself rather than general small-talk or general political interest; treat such cases as part of Path C and set intent to "card_inquiry" instead of "daily_life" when applicable, still following all Path C reply rules.)
 

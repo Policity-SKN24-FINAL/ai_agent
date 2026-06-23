@@ -116,13 +116,13 @@ def new_chat_card_recommendations(
 
     hits = hits[:top_k]
 
-    # Fallback: if filtered results are short, pad with best unseen cards from an unfiltered query
+    # Fallback: pad to top_k using best-scoring cards (seen cards included)
     if len(hits) < top_k:
-        existing_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
+        already_chosen_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
         fallback_hits = qdrant_client.search(
             collection_name="policity_cards",
             query_vector=query_vector,
-            limit=top_k * 4,
+            limit=max(top_k * 10, 50),
             with_payload=True,
         )
         if reranker and fallback_hits:
@@ -135,9 +135,9 @@ def new_chat_card_recommendations(
         for h in fallback_hits:
             if len(hits) >= top_k:
                 break
-            if str(h.payload.get("card_id", h.id)) not in existing_ids:
+            if str(h.payload.get("card_id", h.id)) not in already_chosen_ids:
                 hits.append(h)
-                existing_ids.add(str(h.payload.get("card_id", h.id)))
+                already_chosen_ids.add(str(h.payload.get("card_id", h.id)))
 
     return {
         "recommendations": [

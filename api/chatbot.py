@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from agents.chatbot.chatbot import (
     ChatBlockedError,
-    # _generate_recommend_message,
+    check_message_card_consistency,
     generate_recommend_message,
     handle_chat_request,
     handle_chat_request_stream,
@@ -53,13 +53,13 @@ class ChatRequest(BaseModel):
         default=None,
         description="Existing compressed summary string from MySQL.",
     )
-    daily_life_conversation_count: int = Field(
-        default=0,
-        description="Running casual-turn counter; persisted by Django.",
-    )
     foul_count: int = Field(
         default=0,
         description="Cumulative profanity/bias violation counter; persisted by Django.",
+    )
+    daily_life_count: int = Field(
+        default=0,
+        description="Consecutive daily-life turn counter for this session; persisted by Django.",
     )
     request_summary: bool
     recent_msg_ids:    Optional[List[int]] = Field(default=None, description="IDs of recent messages in the session.")
@@ -101,6 +101,7 @@ class RecommendationRequest(BaseModel):
     user_profile_text: str
     seen_card_ids: list[int] = []
     top_k: int = 3
+    chat_summary: Optional[str] = None
 
 
 class CardHit(BaseModel):
@@ -223,8 +224,16 @@ async def recommend_cards(body: RecommendationRequest):
         ]
 
         logger.info("[recommendations] Generating recommendation message...")
-        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined, card_summaries)
+        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined, card_summaries, chat_summary=body.chat_summary)
         logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
+
+        consistent = await check_message_card_consistency(message, card_summaries)
+        if not consistent:
+            logger.warning(
+                "[recommendations] MISMATCH — message does not match cards | "
+                "user_id=%s | message='%s' | cards=%s",
+                body.user_id, message, hits_titles_combined,
+            )
 
         logger.info("[recommendations] DONE | user_id=%s | total=%d", body.user_id, len(hits))
         return RecommendationResponse(
