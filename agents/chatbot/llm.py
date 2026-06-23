@@ -132,9 +132,9 @@ async def generate_recommend_message(
     user_profile_text: str,
     card_titles: str,
     card_summaries: Optional[List[Dict]] = None,
+    chat_summary: Optional[str] = None,
 ) -> str:
-    """Generate a short, friendly intro message for card recommendations (#7: uses content snippets for richer context)."""
-    # Build a richer card description block when content snippets are available
+    """Generate a short, friendly intro message for card recommendations."""
     if card_summaries:
         card_block = "\n".join(
             f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
@@ -144,6 +144,10 @@ async def generate_recommend_message(
     else:
         card_block = card_titles
 
+    conversation_context = (
+        f"Recent conversation summary: {chat_summary}\n\n" if chat_summary else ""
+    )
+
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -151,26 +155,78 @@ async def generate_recommend_message(
                 {
                     "role": "system",
                     "content": (
-                        "You are a friendly political information assistant. "
-                        "Write ONE short, friendly sentence in Korean introducing card recommendations. "
-                        "Crucially, you MUST briefly state WHY these cards are being recommended based on the user's interests. "
-                        "Examples: '환경 정책에 관심이 많으셔서 이 카드들을 추천해 드려요!', '청년 지원금에 대해 알아보고 계시니, 이 내용이 도움이 될 거예요.' "
-                        "Do not list the card titles in the response. "
-                        "Always respond in Korean only. Reply with ONLY the sentence, no quotes."
+                        "You are a friendly Korean policy information assistant. "
+                        "Your job: write ONE short, friendly sentence in Korean that introduces a set of recommended policy cards.\n\n"
+                        "Rules:\n"
+                        "1. First, identify which part of the user's interests (and recent conversation, if provided) each card actually connects to.\n"
+                        "2. Write a sentence that honestly summarizes the REAL reasons ALL the cards were recommended — "
+                        "if the cards cover different topics, reflect that breadth rather than picking just one theme.\n"
+                        "3. Do NOT state a single interest as the reason if only some cards match it.\n"
+                        "4. If a recent conversation summary is provided, use it to make the reason more specific and personal.\n"
+                        "5. Do not list card titles in the response.\n"
+                        "6. Always respond in Korean only. Reply with ONLY the sentence, no quotes.\n\n"
+                        "Example (cards span job support AND housing AND scholarship): "
+                        "'취업 준비와 생활 지원에 도움이 될 카드들을 골라봤어요 — 취업부터 신혼 정착, 장학금까지 다양하게 담았어요!'"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"User Interests: {user_profile_text}\nRecommended Cards:\n{card_block}"
+                    "content": (
+                        f"User Interests: {user_profile_text}\n\n"
+                        f"{conversation_context}"
+                        f"Recommended Cards (with their actual content):\n{card_block}\n\n"
+                        "For each card, identify which of the user's interests or recent conversation topics it actually connects to, "
+                        "then write ONE sentence that covers all cards honestly."
+                    ),
                 },
             ],
             temperature=0.7,
-            max_tokens=80,
+            max_tokens=100,
         )
         return response.choices[0].message.content.strip()
     except Exception as exc:
         logger.warning("Failed to generate recommend message: %s", exc)
         return "회원님의 관심사에 맞춘 추천 카드입니다. 이런 카드는 어떤가요?"
+
+
+async def check_message_card_consistency(
+    message: str,
+    card_summaries: List[Dict],
+) -> bool:
+    """LLM check: does the generated message accurately reflect the recommended cards?
+    Returns True if consistent, False if a mismatch is detected. Errors default to True."""
+    card_block = "\n".join(
+        f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
+        for s in card_summaries
+        if s.get("title")
+    )
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a quality checker for a Korean policy recommendation chatbot. "
+                        "You will be given a short Korean intro message and a list of recommended policy cards. "
+                        "Check whether the topic or interest category mentioned in the message (e.g. '일자리', '청년', '환경') "
+                        "is genuinely relevant to the cards listed. "
+                        "Reply with ONLY 'YES' if the message accurately reflects the cards, or 'NO' if it does not."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Message: {message}\n\nCards:\n{card_block}",
+                },
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        return verdict == "YES"
+    except Exception as exc:
+        logger.warning("Consistency check failed (defaulting to OK): %s", exc)
+        return True
 
 
 async def generate_clarifying_question(user_query: str, user_profile_text: str) -> str:

@@ -14,6 +14,7 @@ from agents.bias_check import BiasClassifier, check_ai_bias, check_content_bias
 from agents.hate_detection import run_hate_detection, llm_profanity_check
 
 from .llm import (
+    check_message_card_consistency,
     classify_user_intent,
     compress_history,
     generate_answer_tool,
@@ -93,7 +94,6 @@ async def _handle_card_inquiry(
     card_title: str,
     category_id: Optional[int],
     user_profile_text: str,
-    total_tokens: int,
     qdrant_client,
     chat_history: Optional[list] = None,
     **_,
@@ -183,6 +183,13 @@ async def _handle_recommend(
 
     rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries)
     logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
+
+    consistent = await check_message_card_consistency(rec_message, card_summaries)
+    if not consistent:
+        logger.warning(
+            "[6/6][%s] MISMATCH — message does not match cards | message='%s' | cards='%s'",
+            log_tag, rec_message, hits_titles_combined,
+        )
 
     return {
         "routing":         "recommend",
@@ -331,7 +338,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     user_messages = [msg for msg in chat_history if msg.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
 
-    allow_recommend = _query_signals_recommendation(user_query) or len(last_2_user_msgs) >= 2
+    allow_recommend = _query_signals_recommendation(user_query)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
     if not allow_recommend:
         logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
@@ -356,8 +363,20 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
     reply        = classification["reply"]
     reason       = classification["reason"]
     total_tokens = classification["prompt_tokens"]
-    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s",
-                intent, reason, (reply or "")[:100], total_tokens)
+
+    daily_life_count: int = payload.get("daily_life_count", 0)
+    if intent == "daily_life":
+        if daily_life_count >= 3:
+            logger.info("[5/6] daily_life_count=%d >= 3 — overriding to recommend", daily_life_count)
+            intent = "recommend_based_on_user_profile"
+            daily_life_count = 0
+        else:
+            daily_life_count += 1
+    else:
+        daily_life_count = 0
+
+    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s | daily_life_count=%d",
+                intent, reason, (reply or "")[:100], total_tokens, daily_life_count)
 
 
     # ── Route ─────────────────────────────────────────────────────────────────
@@ -383,16 +402,17 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         )
 
     result: Dict[str, Any] = {
-        "chat_session_id": chat_session_id,
-        "card_id":         card_id,
-        "routing":         intent,
-        "intent_reason":   reason,
-        "answer":          None,
-        "message":         None,
-        "recommendations": None,
-        "new_summary":     new_summary,
-        "recent_msg_ids":  recent_msg_ids,
-        "prompt_tokens":   total_tokens,
+        "chat_session_id":  chat_session_id,
+        "card_id":          card_id,
+        "routing":          intent,
+        "intent_reason":    reason,
+        "answer":           None,
+        "message":          None,
+        "recommendations":  None,
+        "new_summary":      new_summary,
+        "recent_msg_ids":   recent_msg_ids,
+        "prompt_tokens":    total_tokens,
+        "daily_life_count": daily_life_count,
         **partial,
     }
 
@@ -423,19 +443,16 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     if card_id is not None:
         card_id = str(card_id)
 
-    logger.info("━━━ [handle_chat_request_stream] START | user_id=%s | card_id=%s | query='%s'",
-                user_id, card_id, user_query[:60])
+    logger.info("[stream][1] start user_id=%s card_id=%s query='%s'", user_id, card_id, user_query[:100])
 
     def _sse(obj: dict) -> str:
         return f"data: {_json.dumps(obj, ensure_ascii=False)}\n\n"
 
     # ── Hate / profanity gate ─────────────────────────────────────────────────
-    logger.info("[1/6] Running hate/profanity detection...")
+    logger.info("[stream][2] running hate/profanity gate")
     hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
-    logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
-                hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
     if not hate_result["passed"]:
-        logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
+        logger.warning("[stream][2] hate detection blocked: layer=%s matched='%s'", hate_result["violation_type"], hate_result.get("matched"))
         raise ChatBlockedError(
             status_code=400,
             detail={
@@ -448,13 +465,10 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             },
         )
 
-    logger.info("[1b/6] Running LLM profanity check...")
     llm_profanity_result = await llm_profanity_check(user_query)
-    logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
-                llm_profanity_result["passed"], llm_profanity_result.get("matched"))
     if not llm_profanity_result["passed"]:
         matched = llm_profanity_result.get("matched", "")
-        logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
+        logger.warning("[stream][2] llm profanity check blocked: matched='%s'", matched)
         raise ChatBlockedError(
             status_code=400,
             detail={
@@ -466,51 +480,40 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
                 "categories": {"llm_profanity": True},
             },
         )
+    logger.info("[stream][2] profanity gate passed")
 
     chat_session_id = payload.get("chat_session_id") or str(uuid.uuid4())
     chat_history    = payload.get("chat_history") or []
     recent_msg_ids  = payload.get("recent_msg_ids") or []
 
     # ── Compress history ──────────────────────────────────────────────────────
-    logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
-                payload.get("request_summary"), len(chat_history))
     new_summary = ""
     if payload.get("request_summary"):
+        logger.info("[stream][3] compressing chat history (%d messages)", len(chat_history))
         new_summary = await compress_history(chat_history)
-        logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
+        logger.info("[stream][3] history compressed")
 
     # ── Fetch card context ────────────────────────────────────────────────────
-    logger.info("[4/6] Fetching card context: card_id=%s", card_id)
     card_context = ""
     card_title   = ""
     category_id  = None
     if card_id:
+        logger.info("[stream][4] fetching card context for card_id=%s", card_id)
         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
         card_context = _build_card_context(card_payload)
         card_title   = card_payload.get("title", "")
         category_id  = card_payload.get("category_id")
-        if not card_payload:
-            logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
-        else:
-            logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
-                        card_title, category_id, card_context[:120])
+        logger.info("[stream][4] card fetched title='%s' category_id=%s", card_title, category_id)
     else:
-        logger.info("[4/6] No card_id provided, skipping card context fetch.")
+        logger.info("[stream][4] no card_id — skipping card fetch")
 
     # ── Classify intent ───────────────────────────────────────────────────────
-    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | last_2_user_msgs=%s",
-                (payload.get("user_profile_text") or "")[:100],
-                payload.get("seen_card_ids"),
-                [m.get("content", "")[:60] for m in (([msg for msg in chat_history if msg.get("role") == "user"])[-2:])])
     user_messages    = [m for m in chat_history if m.get("role") == "user"]
     last_2_user_msgs = user_messages[-2:]
-    allow_recommend        = _query_signals_recommendation(user_query) or len(last_2_user_msgs) >= 2
+    allow_recommend        = _query_signals_recommendation(user_query)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
-    if not allow_recommend:
-        logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
-    if not allow_recommend_reason:
-        logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
 
+    logger.info("[stream][5] classifying intent allow_recommend=%s allow_recommend_reason=%s", allow_recommend, allow_recommend_reason)
     classification = await classify_user_intent(
         user_query=user_query,
         user_profile_text=payload["user_profile_text"],
@@ -527,9 +530,19 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     reason       = classification["reason"]
     total_tokens = classification["prompt_tokens"]
 
-    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s",
-                intent, reason, (reply or "")[:100], total_tokens)
-    logger.info("[6/6] Routing to intent branch: '%s'", intent)
+    # After 3 consecutive daily_life turns, force a recommendation.
+    daily_life_count: int = payload.get("daily_life_count", 0)
+    if intent == "daily_life":
+        if daily_life_count >= 3:
+            logger.info("[stream][5] daily_life_count=%d >= 3 — overriding to recommend", daily_life_count)
+            intent = "recommend_based_on_user_profile"
+            daily_life_count = 0
+        else:
+            daily_life_count += 1
+    else:
+        daily_life_count = 0
+
+    logger.info("[stream][5] intent='%s' reason='%s' tokens=%d daily_life_count=%d", intent, reason, total_tokens, daily_life_count)
 
     # ── Send metadata before text starts ─────────────────────────────────────
     yield _sse({
@@ -541,20 +554,24 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     })
 
     # ── Stream or resolve answer ──────────────────────────────────────────────
+    logger.info("[stream][6] handling intent='%s'", intent)
     if intent == "card_inquiry":
         if not card_context:
+            logger.info("[stream][6] card_inquiry — no card context, generating clarifying question")
             answer = await generate_clarifying_question(
                 user_query=user_query,
                 user_profile_text=payload.get("user_profile_text") or "",
             )
             yield _sse({"type": "chunk", "text": answer})
         else:
+            logger.info("[stream][6] card_inquiry — searching policy docs for extra context")
             extra_context = await search_policy_docs(
                 user_query,
                 card_title=card_title,
                 category_id=category_id,
                 qdrant_client=qdrant_client,
             )
+            logger.info("[stream][6] streaming answer chunks")
             answer_chunks: list[str] = []
             async for chunk in generate_answer_tool_stream(
                 user_query=user_query,
@@ -565,12 +582,15 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
                 answer_chunks.append(chunk)
                 yield _sse({"type": "chunk", "text": chunk})
             answer = "".join(answer_chunks)
+            logger.info("[stream][6] card_inquiry answer complete len=%d", len(answer))
 
     elif intent == "daily_life":
+        logger.info("[stream][6] daily_life — returning classify reply directly")
         answer = reply
         yield _sse({"type": "chunk", "text": answer})
 
     elif intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query"):
+        logger.info("[stream][6] recommend intent='%s'", intent)
         partial = await _handle_recommend(
             intent=intent,
             reply=reply,
@@ -580,8 +600,10 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         )
         yield _sse({"type": "recommend", **partial})
         answer = partial.get("message", "")
+        logger.info("[stream][6] recommend done hits=%d", len(partial.get("cards", [])))
 
     elif intent == "recommend_reason":
+        logger.info("[stream][6] recommend_reason — generating reason")
         generation = await generate_recommend_reason(
             user_profile_text=payload.get("user_profile_text") or "",
             card_context=card_context,
@@ -589,8 +611,10 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         total_tokens += generation["prompt_tokens"]
         answer = generation["answer"]
         yield _sse({"type": "chunk", "text": answer})
+        logger.info("[stream][6] recommend_reason done tokens=%d", generation["prompt_tokens"])
 
     else:
+        logger.info("[stream][6] fallback intent='%s'", intent)
         answer = reply or ""
         if answer:
             yield _sse({"type": "chunk", "text": answer})
@@ -599,15 +623,14 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     chat_history.append({"role": "user",      "content": user_query})
     chat_history.append({"role": "assistant", "content": answer})
 
-    logger.info("━━━ [handle_chat_request_stream] DONE | routing=%s | tokens=%s | history_len=%d",
-                intent, total_tokens, len(chat_history))
-
+    logger.info("[stream][7] done total_tokens=%d daily_life_count=%d", total_tokens, daily_life_count)
     yield _sse({
-        "type":           "done",
-        "new_summary":    new_summary,
-        "recent_msg_ids": recent_msg_ids,
-        "prompt_tokens":  total_tokens,
-        "foul_count":     payload.get("foul_count", 0),
+        "type":             "done",
+        "new_summary":      new_summary,
+        "recent_msg_ids":   recent_msg_ids,
+        "prompt_tokens":    total_tokens,
+        "foul_count":       payload.get("foul_count", 0),
+        "daily_life_count": daily_life_count,
     })
 
 
