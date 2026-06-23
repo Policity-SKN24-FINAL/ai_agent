@@ -77,6 +77,17 @@ def _thread_config(session_id: int) -> dict:
     return {"configurable": {"thread_id": str(session_id)}}
 
 
+async def _raw_delete_thread(saver, thread_id: str):
+    """adelete_thread가 없을 때 SQLite에서 thread 행 직접 삭제 (폴백)."""
+    conn = saver.conn   # aiosqlite connection
+    for tbl in ("writes", "checkpoints", "checkpoint_blobs"):
+        try:
+            await conn.execute(f"DELETE FROM {tbl} WHERE thread_id = ?", (thread_id,))
+        except Exception:
+            pass   # 버전마다 테이블명 상이 — 존재하는 것만 삭제
+    await conn.commit()
+
+
 def _stage_to_round(stage: str) -> str:
     mapping = {"position": "1", "pro_round": "2", "con_round": "3", "summary": "4", "done": "4"}
     return mapping.get(stage, "1")
@@ -121,6 +132,20 @@ async def _cmd_create(session_id: int, req: DebateCommand):
 
     graph  = _get_graph()
     config = _thread_config(session_id)
+
+    # ★ 같은 thread_id(=session_id)에 남아있을 수 있는 옛 체크포인트 제거 (메시지 누적 오염 방지)
+    try:
+        thread_id = str(session_id)
+        if hasattr(graph, "adelete_thread"):
+            await graph.adelete_thread(thread_id)
+        elif hasattr(graph.checkpointer, "adelete_thread"):
+            await graph.checkpointer.adelete_thread(thread_id)
+        elif hasattr(graph.checkpointer, "delete_thread"):
+            graph.checkpointer.delete_thread(thread_id)
+        else:
+            await _raw_delete_thread(graph.checkpointer, thread_id)
+    except Exception as e:
+        logger.warning(f"thread 체크포인트 삭제 실패(계속 진행) id={session_id}: {e}")
 
     initial_state = make_initial_state(
         debate_id   = session_id,
