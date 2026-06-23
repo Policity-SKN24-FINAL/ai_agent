@@ -91,6 +91,13 @@ def make_initial_state(
     user_stance: Optional[Literal["pro", "con"]] = None,
 ) -> DebateState:
     """DebateState 초기값 생성"""
+    # PHASE 2: hard + ai_vs_user + user_stance == "pro"
+    # → 찬성 유저가 먼저 입장을 직접 작성하므로 첫 발언자를 user로
+    first_speaker = (
+        "user"
+        if (mode == "ai_vs_user" and difficulty == "hard" and user_stance == "pro")
+        else "pro"
+    )
     return DebateState(
         debate_id=debate_id,
         mode=mode,
@@ -100,7 +107,7 @@ def make_initial_state(
         current_stage="position",
         current_round=1,
         current_turn_step="argument",
-        current_speaker="pro",
+        current_speaker=first_speaker,
         position_pro_done=False,
         position_con_done=False,
         messages=[],
