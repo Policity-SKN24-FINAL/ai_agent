@@ -219,14 +219,25 @@ def make_nodes(
         round_      = state["current_round"]
         mode        = state["mode"]
         user_stance = state.get("user_stance")
+        difficulty  = state.get("difficulty", "easy")
         updates: dict = {}
 
         if stage == "position":
             speaker = state["current_speaker"]
-            if speaker == "pro":
+            # PHASE 2: hard + ai_vs_user 여부 플래그
+            is_hard_user = (mode == "ai_vs_user" and difficulty == "hard")
+
+            # 찬성 입장 완료 조건:
+            #   - AI pro가 발언했거나
+            #   - user가 pro 입장으로 직접 작성했을 때 (hard + stance=pro)
+            if speaker == "pro" or (speaker == "user" and user_stance == "pro"):
                 updates["position_pro_done"] = True
-                updates["current_speaker"]   = "con"
+                # 다음 발언자 결정: 반대가 유저(hard+con)면 user, 아니면 AI con
+                updates["current_speaker"] = (
+                    "user" if (is_hard_user and user_stance == "con") else "con"
+                )
             else:
+                # 반대 입장 완료: AI con이 발언했거나 user가 con 입장을 직접 작성
                 updates["position_con_done"] = True
                 updates["current_stage"]     = "pro_round"
                 updates["current_round"]     = 1
