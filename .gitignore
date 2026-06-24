@@ -66,3 +66,10 @@ upload_hate_collection.py
 
 # ── AWS  ──────────────────────────────────────────────────
 policity-aiagent.pem
+
+
+# md 파일들
+RAG_RELEVANCE_FIX_GUIDE.md
+
+# 테스트 파일
+test_rag_threshold.ipynb
