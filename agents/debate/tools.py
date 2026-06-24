@@ -71,12 +71,12 @@ def _format_sources(results: List[Dict]) -> str:
         url      = meta.get("source_url", meta.get("url", ""))
         snippet  = r.get("content", "")[:200]
 
-        if doc_type == "policies":
+        if doc_type == "policy":
             lines.append(
                 f"[정책] {meta.get('title','')} · {meta.get('department','')}\n"
                 f"  내용: {snippet}\n  출처: {url or '(URL 없음)'}"
             )
-        elif doc_type == "bills":
+        elif doc_type == "bill":
             lines.append(
                 f"[법안] {meta.get('title','')} (의안번호 {meta.get('bill_num','')})\n"
                 f"  내용: {snippet}\n  출처: {url or '(URL 없음)'}"
