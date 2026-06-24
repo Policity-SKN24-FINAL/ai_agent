@@ -22,6 +22,7 @@ from qdrant_client import models as qmodels
 logger = logging.getLogger(__name__)
 
 COLLECTION_NAME = "policity_docs"
+SCORE_THRESHOLD = 0.35   # 코사인 하한. 테스트 해보며 0.30~0.45 조정
 _embedder = None
 
 
@@ -152,6 +153,9 @@ def retrieve_all(
     for doc_type, k in [("news", news_k), ("policy", policy_k), ("bill", bill_k)]:
         try:
             hits = _search(client, vec, k, doc_type)
+            # 점수 하한 미만 제거 — 주제 무관 저점수 문서 차단
+            hits = [h for h in hits if h.get("score", 0.0) >= SCORE_THRESHOLD - 1e-9]
+            logger.info(f"retrieve_all [{doc_type}] top_score={hits[0]['score']:.3f} kept={len(hits)}" if hits else f"retrieve_all [{doc_type}] kept=0 (all below threshold)")
             results.extend(hits)
         except Exception as e:
             logger.warning(f"retrieve_all [{doc_type}] 실패: {e}")
