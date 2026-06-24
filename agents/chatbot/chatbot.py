@@ -275,204 +275,204 @@ _INTENT_HANDLERS = {
 }
 
 
-async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Dict[str, Any]:
-    """
+# async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Dict[str, Any]:
+#     """
 
-    """
-    user_id    = payload["user_id"]
-    user_query = payload["user_query"]
-    card_id    = payload.get("card_id")
-    if card_id is not None:
-        card_id = str(card_id)
+#     """
+#     user_id    = payload["user_id"]
+#     user_query = payload["user_query"]
+#     card_id    = payload.get("card_id")
+#     if card_id is not None:
+#         card_id = str(card_id)
 
-    logger.info("━━━ [handle_chat_request] START | user_id=%s | card_id=%s | query='%s'",
-                user_id, card_id, user_query[:60])
+#     logger.info("━━━ [handle_chat_request] START | user_id=%s | card_id=%s | query='%s'",
+#                 user_id, card_id, user_query[:60])
 
-    # ── Hate / profanity gate ─────────────────────────────────────────────────
-    logger.info("[1/6] Running hate/profanity detection...")
-    hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
-    logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
-                hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
-    if not hate_result["passed"]:
-        logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
-        raise ChatBlockedError(
-            status_code=400,
-            detail={
-                "error":      "profanity_detected",
-                "status":     "PROFANE",
-                "reason":     hate_result["message"],
-                "censored":   user_query.replace(hate_result["matched"], "*" * len(hate_result["matched"])) if hate_result["matched"] else user_query,
-                "layer":      hate_result["violation_type"],
-                "categories": {hate_result["violation_type"]: True},
-            },
-        )
+#     # ── Hate / profanity gate ─────────────────────────────────────────────────
+#     logger.info("[1/6] Running hate/profanity detection...")
+#     hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
+#     logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
+#                 hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
+#     if not hate_result["passed"]:
+#         logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
+#         raise ChatBlockedError(
+#             status_code=400,
+#             detail={
+#                 "error":      "profanity_detected",
+#                 "status":     "PROFANE",
+#                 "reason":     hate_result["message"],
+#                 "censored":   user_query.replace(hate_result["matched"], "*" * len(hate_result["matched"])) if hate_result["matched"] else user_query,
+#                 "layer":      hate_result["violation_type"],
+#                 "categories": {hate_result["violation_type"]: True},
+#             },
+#         )
 
-    # ── LLM profanity gate (3rd layer) ───────────────────────────────────────
-    logger.info("[1b/6] Running LLM profanity check...")
-    llm_profanity_result = await llm_profanity_check(user_query)
-    logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
-                llm_profanity_result["passed"], llm_profanity_result.get("matched"))
-    if not llm_profanity_result["passed"]:
-        matched = llm_profanity_result.get("matched", "")
-        logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
-        raise ChatBlockedError(
-            status_code=400,
-            detail={
-                "error":      "profanity_detected",
-                "status":     "PROFANE",
-                "reason":     llm_profanity_result["message"],
-                "censored":   user_query.replace(matched, "*" * len(matched)) if matched else user_query,
-                "layer":      "llm_profanity",
-                "categories": {"llm_profanity": True},
-            },
-        )
+#     # ── LLM profanity gate (3rd layer) ───────────────────────────────────────
+#     logger.info("[1b/6] Running LLM profanity check...")
+#     llm_profanity_result = await llm_profanity_check(user_query)
+#     logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
+#                 llm_profanity_result["passed"], llm_profanity_result.get("matched"))
+#     if not llm_profanity_result["passed"]:
+#         matched = llm_profanity_result.get("matched", "")
+#         logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
+#         raise ChatBlockedError(
+#             status_code=400,
+#             detail={
+#                 "error":      "profanity_detected",
+#                 "status":     "PROFANE",
+#                 "reason":     llm_profanity_result["message"],
+#                 "censored":   user_query.replace(matched, "*" * len(matched)) if matched else user_query,
+#                 "layer":      "llm_profanity",
+#                 "categories": {"llm_profanity": True},
+#             },
+#         )
 
-    # ── Bias gate ─────────────────────────────────────────────────────────────
-    # logger.info("[2/6] Running user query bias check...")
-    # user_bias_result = check_content_bias(user_query, classifier)
-    # logger.info("[2/6] Bias check result: passed=%s | reason=%s",
-    #             user_bias_result.get("passed", True), user_bias_result.get("reason"))
-    # if not user_bias_result.get("passed", True):
-    #     logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
-    #     raise ChatBlockedError(
-    #         status_code=400,
-    #         detail={
-    #             "error":   "biased_query",
-    #             "status":  "BIASED",
-    #             "reason":  user_bias_result.get("reason", ""),
-    #             "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
-    #         },
-    #     )
+#     # ── Bias gate ─────────────────────────────────────────────────────────────
+#     # logger.info("[2/6] Running user query bias check...")
+#     # user_bias_result = check_content_bias(user_query, classifier)
+#     # logger.info("[2/6] Bias check result: passed=%s | reason=%s",
+#     #             user_bias_result.get("passed", True), user_bias_result.get("reason"))
+#     # if not user_bias_result.get("passed", True):
+#     #     logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
+#     #     raise ChatBlockedError(
+#     #         status_code=400,
+#     #         detail={
+#     #             "error":   "biased_query",
+#     #             "status":  "BIASED",
+#     #             "reason":  user_bias_result.get("reason", ""),
+#     #             "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
+#     #         },
+#     #     )
 
-    # ── Unpack session state ──────────────────────────────────────────────────
-    chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
-    chat_history                  = payload.get("chat_history") or []
-    chat_summary                  = payload.get("chat_summary") or ""
-    recent_msg_ids                  = payload.get("recent_msg_ids") or []
+#     # ── Unpack session state ──────────────────────────────────────────────────
+#     chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
+#     chat_history                  = payload.get("chat_history") or []
+#     chat_summary                  = payload.get("chat_summary") or ""
+#     recent_msg_ids                  = payload.get("recent_msg_ids") or []
     
-    # ── Compress history ──────────────────────────────────────────────────────
-    logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
-                payload.get("request_summary"), len(chat_history))
-    request_summary    = payload.get("request_summary")
-    new_summary = ""
-    if request_summary:
-        new_summary = await compress_history(chat_history)
-        logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
+#     # ── Compress history ──────────────────────────────────────────────────────
+#     logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
+#                 payload.get("request_summary"), len(chat_history))
+#     request_summary    = payload.get("request_summary")
+#     new_summary = ""
+#     if request_summary:
+#         new_summary = await compress_history(chat_history)
+#         logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
 
-    # ── Fetch card context ────────────────────────────────────────────────────
-    logger.info("[4/6] Fetching card context: card_id=%s", card_id)
-    card_context  = ""
-    card_title    = ""
-    category_id   = None
-    if card_id:
-        card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
-        card_context = _build_card_context(card_payload)
-        card_title   = card_payload.get("title", "")
-        category_id  = card_payload.get("category_id")
-        if not card_payload:
-            logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
-        else:
-            logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
-                        card_title, category_id, card_context[:120])
-    else:
-        logger.info("[4/6] No card_id provided, skipping card context fetch.")
+#     # ── Fetch card context ────────────────────────────────────────────────────
+#     logger.info("[4/6] Fetching card context: card_id=%s", card_id)
+#     card_context  = ""
+#     card_title    = ""
+#     category_id   = None
+#     if card_id:
+#         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
+#         card_context = _build_card_context(card_payload)
+#         card_title   = card_payload.get("title", "")
+#         category_id  = card_payload.get("category_id")
+#         if not card_payload:
+#             logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
+#         else:
+#             logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
+#                         card_title, category_id, card_context[:120])
+#     else:
+#         logger.info("[4/6] No card_id provided, skipping card context fetch.")
 
-    # ── Classify intent ───────────────────────────────────────────────────────
-    # Last few full turns (both user and assistant, chronological) — gives the classifier
-    # the assistant's preceding reply so it can tell when the current message is a
-    # context-dependent follow-up ("그거 어디서 신청해?") rather than standalone small-talk.
-    recent_turns = chat_history[-4:]
-    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | recent_turns=%s",
-                (payload.get("user_profile_text") or "")[:100],
-                payload.get("seen_card_ids"),
-                [f"{m.get('role')}:{(m.get('content') or '')[:60]}" for m in recent_turns])
+#     # ── Classify intent ───────────────────────────────────────────────────────
+#     # Last few full turns (both user and assistant, chronological) — gives the classifier
+#     # the assistant's preceding reply so it can tell when the current message is a
+#     # context-dependent follow-up ("그거 어디서 신청해?") rather than standalone small-talk.
+#     recent_turns = chat_history[-4:]
+#     logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | recent_turns=%s",
+#                 (payload.get("user_profile_text") or "")[:100],
+#                 payload.get("seen_card_ids"),
+#                 [f"{m.get('role')}:{(m.get('content') or '')[:60]}" for m in recent_turns])
 
-    allow_recommend = _query_signals_recommendation(user_query)
-    allow_recommend_reason = _query_signals_recommend_reason(user_query)
-    if not allow_recommend:
-        logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
-    if not allow_recommend_reason:
-        logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
+#     allow_recommend = _query_signals_recommendation(user_query)
+#     allow_recommend_reason = _query_signals_recommend_reason(user_query)
+#     if not allow_recommend:
+#         logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
+#     if not allow_recommend_reason:
+#         logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
 
-    classification = await classify_user_intent(
-        user_query=user_query,
-        # chat_summary=payload["chat_summary"],
-        user_profile_text=payload["user_profile_text"],
-        seen_card_ids=payload["seen_card_ids"],
-        chat_session_id=payload["chat_session_id"],
-        # daily life
-        recent_turns=recent_turns,
-        # card inquiry
-        card_context=card_context,
-        allow_recommend=allow_recommend,
-        allow_recommend_reason=allow_recommend_reason,
-    )
+#     classification = await classify_user_intent(
+#         user_query=user_query,
+#         # chat_summary=payload["chat_summary"],
+#         user_profile_text=payload["user_profile_text"],
+#         seen_card_ids=payload["seen_card_ids"],
+#         chat_session_id=payload["chat_session_id"],
+#         # daily life
+#         recent_turns=recent_turns,
+#         # card inquiry
+#         card_context=card_context,
+#         allow_recommend=allow_recommend,
+#         allow_recommend_reason=allow_recommend_reason,
+#     )
 
-    intent       = classification["intent"]
-    reply        = classification["reply"]
-    reason       = classification["reason"]
-    total_tokens = classification["prompt_tokens"]
+#     intent       = classification["intent"]
+#     reply        = classification["reply"]
+#     reason       = classification["reason"]
+#     total_tokens = classification["prompt_tokens"]
 
-    daily_life_count: int = payload.get("daily_life_count", 0)
-    if intent == "daily_life":
-        if daily_life_count >= 3:
-            logger.info("[5/6] daily_life_count=%d >= 3 — overriding to recommend", daily_life_count)
-            intent = "recommend_based_on_user_profile"
-            daily_life_count = 0
-        else:
-            daily_life_count += 1
-    else:
-        daily_life_count = 0
+#     daily_life_count: int = payload.get("daily_life_count", 0)
+#     if intent == "daily_life":
+#         if daily_life_count >= 3:
+#             logger.info("[5/6] daily_life_count=%d >= 3 — overriding to recommend", daily_life_count)
+#             intent = "recommend_based_on_user_profile"
+#             daily_life_count = 0
+#         else:
+#             daily_life_count += 1
+#     else:
+#         daily_life_count = 0
 
-    logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s | daily_life_count=%d",
-                intent, reason, (reply or "")[:100], total_tokens, daily_life_count)
+#     logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s | daily_life_count=%d",
+#                 intent, reason, (reply or "")[:100], total_tokens, daily_life_count)
 
 
-    # ── Route ─────────────────────────────────────────────────────────────────
-    logger.info("[6/6] Routing to intent branch: '%s'", intent)
+#     # ── Route ─────────────────────────────────────────────────────────────────
+#     logger.info("[6/6] Routing to intent branch: '%s'", intent)
 
-    handler = _INTENT_HANDLERS.get(intent)
-    if handler is None:
-        logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
-        partial: Dict[str, Any] = {}
-    else:
-        partial = await handler(
-            intent=intent,
-            reply=reply,
-            user_query=user_query,
-            card_context=card_context,
-            card_title=card_title,
-            category_id=category_id,
-            user_profile_text=payload.get("user_profile_text") or "",
-            seen_card_ids=payload.get("seen_card_ids") or [],
-            total_tokens=total_tokens,
-            qdrant_client=qdrant_client,
-            chat_history=chat_history,
-        )
+#     handler = _INTENT_HANDLERS.get(intent)
+#     if handler is None:
+#         logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
+#         partial: Dict[str, Any] = {}
+#     else:
+#         partial = await handler(
+#             intent=intent,
+#             reply=reply,
+#             user_query=user_query,
+#             card_context=card_context,
+#             card_title=card_title,
+#             category_id=category_id,
+#             user_profile_text=payload.get("user_profile_text") or "",
+#             seen_card_ids=payload.get("seen_card_ids") or [],
+#             total_tokens=total_tokens,
+#             qdrant_client=qdrant_client,
+#             chat_history=chat_history,
+#         )
 
-    result: Dict[str, Any] = {
-        "chat_session_id":  chat_session_id,
-        "card_id":          card_id,
-        "routing":          intent,
-        "intent_reason":    reason,
-        "answer":           None,
-        "message":          None,
-        "recommendations":  None,
-        "new_summary":      new_summary,
-        "recent_msg_ids":   recent_msg_ids,
-        "prompt_tokens":    total_tokens,
-        "daily_life_count": daily_life_count,
-        **partial,
-    }
+#     result: Dict[str, Any] = {
+#         "chat_session_id":  chat_session_id,
+#         "card_id":          card_id,
+#         "routing":          intent,
+#         "intent_reason":    reason,
+#         "answer":           None,
+#         "message":          None,
+#         "recommendations":  None,
+#         "new_summary":      new_summary,
+#         "recent_msg_ids":   recent_msg_ids,
+#         "prompt_tokens":    total_tokens,
+#         "daily_life_count": daily_life_count,
+#         **partial,
+#     }
 
-    # ── Append turn to history ────────────────────────────────────────────────
-    chat_history.append({"role": "user",      "content": user_query})
-    chat_history.append({"role": "assistant", "content": result.get("answer") or ""})
-    result["chat_history"] = chat_history
+#     # ── Append turn to history ────────────────────────────────────────────────
+#     chat_history.append({"role": "user",      "content": user_query})
+#     chat_history.append({"role": "assistant", "content": result.get("answer") or ""})
+#     result["chat_history"] = chat_history
 
-    logger.info("━━━ [handle_chat_request] DONE | routing=%s | tokens=%s | history_len=%d",
-                result.get("routing"), result.get("prompt_tokens"), len(chat_history))
-    return result
+#     logger.info("━━━ [handle_chat_request] DONE | routing=%s | tokens=%s | history_len=%d",
+#                 result.get("routing"), result.get("prompt_tokens"), len(chat_history))
+#     return result
 
 
 async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None):
@@ -612,28 +612,51 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             )
             yield _sse({"type": "chunk", "text": answer})
         else:
-            logger.info("[stream][6] card_inquiry — searching policy docs for extra context")
-            extra_context = await search_policy_docs(
-                user_query,
-                card_title=card_title,
-                category_id=category_id,
-                qdrant_client=qdrant_client,
-            )
+            user_profile_text = payload.get("user_profile_text") or ""
             is_personal_query = _query_signals_eligibility_check(user_query)
-            logger.info("[stream][6] streaming answer chunks | is_personal_query=%s", is_personal_query)
-            answer_chunks: list[str] = []
-            async for chunk in generate_answer_tool_stream(
-                user_query=user_query,
-                context=card_context,
-                extra_context=extra_context or None,
-                chat_history=chat_history,
-                user_profile_text=payload.get("user_profile_text") or "",
-                is_personal_query=is_personal_query,
-            ):
-                answer_chunks.append(chunk)
-                yield _sse({"type": "chunk", "text": chunk})
-            answer = "".join(answer_chunks)
-            logger.info("[stream][6] card_inquiry answer complete len=%d", len(answer))
+            missing_info_answer = None
+            if is_personal_query:
+                logger.info("[stream][6] eligibility-style question detected — checking known info...")
+                eligibility = await check_eligibility_info(
+                    user_query=user_query,
+                    card_context=card_context,
+                    user_profile_text=user_profile_text,
+                    chat_history=chat_history,
+                )
+                logger.info("[stream][6] eligibility check: status=%s missing_fields=%s",
+                            eligibility["status"], eligibility.get("missing_fields"))
+                if eligibility["status"] == "missing_info":
+                    missing_info_answer = await generate_missing_info_question(
+                        card_context=card_context,
+                        missing_fields=eligibility.get("missing_fields", []),
+                    )
+
+            if missing_info_answer is not None:
+                logger.info("[stream][6] card_inquiry — missing personal info, asking clarifying question")
+                answer = missing_info_answer
+                yield _sse({"type": "chunk", "text": answer})
+            else:
+                logger.info("[stream][6] card_inquiry — searching policy docs for extra context")
+                extra_context = await search_policy_docs(
+                    user_query,
+                    card_title=card_title,
+                    category_id=category_id,
+                    qdrant_client=qdrant_client,
+                )
+                logger.info("[stream][6] streaming answer chunks | is_personal_query=%s", is_personal_query)
+                answer_chunks: list[str] = []
+                async for chunk in generate_answer_tool_stream(
+                    user_query=user_query,
+                    context=card_context,
+                    extra_context=extra_context or None,
+                    chat_history=chat_history,
+                    user_profile_text=user_profile_text,
+                    is_personal_query=is_personal_query,
+                ):
+                    answer_chunks.append(chunk)
+                    yield _sse({"type": "chunk", "text": chunk})
+                answer = "".join(answer_chunks)
+                logger.info("[stream][6] card_inquiry answer complete len=%d", len(answer))
 
     elif intent == "daily_life":
         logger.info("[stream][6] daily_life — returning classify reply directly")
