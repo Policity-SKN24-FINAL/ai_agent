@@ -71,12 +71,12 @@ def _format_sources(results: List[Dict]) -> str:
         url      = meta.get("source_url", meta.get("url", ""))
         snippet  = r.get("content", "")[:200]
 
-        if doc_type == "policies":
+        if doc_type == "policy":
             lines.append(
                 f"[정책] {meta.get('title','')} · {meta.get('department','')}\n"
                 f"  내용: {snippet}\n  출처: {url or '(URL 없음)'}"
             )
-        elif doc_type == "bills":
+        elif doc_type == "bill":
             lines.append(
                 f"[법안] {meta.get('title','')} (의안번호 {meta.get('bill_num','')})\n"
                 f"  내용: {snippet}\n  출처: {url or '(URL 없음)'}"
@@ -123,19 +123,15 @@ def _build_rag_query(policy_title: str, stance: str, msg_type: str,
     rebuttal/response: 상대 직전 발언 핵심 내용 반영
     position: 진영 관점 키워드
     """
-    stance_hint = {
-        "pro": "찬성 지지 긍정 효과 필요성",
-        "con": "반대 반론 문제점 부작용 우려",
-    }.get(stance, "")
-
+    # Fix C: stance_hint 제거 — 범용어가 임베딩을 복지/지원 쪽으로 끌어당기는 문제 방지
+    # stance 방향성은 프롬프트 규칙이 담당하므로 검색 쿼리엔 policy_title만 사용
     if msg_type in ("rebuttal", "response", "extra_rebuttal", "extra_response"):
         opponent = "con" if stance == "pro" else "pro"
         for msg in reversed(history):
             if msg["participant"] == opponent:
                 return f"{policy_title} {msg['content'][:150]}"
-        return f"{policy_title} {stance_hint}"
 
-    return f"{policy_title} {stance_hint}"
+    return policy_title
 
 
 def _generate_argument_query(policy_title: str, stance: str,
