@@ -18,7 +18,7 @@ from agents.chatbot.chatbot import (
     ChatBlockedError,
     check_message_card_consistency,
     generate_recommend_message,
-    handle_chat_request,
+    # handle_chat_request,
     handle_chat_request_stream,
     new_chat_card_recommendations,
 )
@@ -120,27 +120,27 @@ class RecommendationResponse(BaseModel):
 
 # ── 엔드포인트 ────────────────────────────────────────────────────────────────
 
-@router.post(
-    "/message",
-    response_model=ChatResponse,
-    summary="챗봇 메시지 전송"
-)
-async def send_message(body: ChatRequest):
-    """
+# @router.post(
+#     "/message",
+#     response_model=ChatResponse,
+#     summary="챗봇 메시지 전송"
+# )
+# async def send_message(body: ChatRequest):
+#     """
 
-    """
-    try:
-        result = await handle_chat_request(body.model_dump(), qdrant_client=_get_qdrant_client())
-        result["foul_count"] = body.foul_count
-        # return new_summary, recent_msg_ids, chat_session_id
-        return result
-    except ChatBlockedError as e:
-        detail = dict(e.detail)
-        detail["foul_count"] = body.foul_count + 1
-        raise HTTPException(status_code=e.status_code, detail=detail)
-    except Exception as e:
-        logger.exception("챗봇 응답 오류")
-        raise HTTPException(status_code=500, detail=str(e))
+#     """
+#     try:
+#         result = await handle_chat_request(body.model_dump(), qdrant_client=_get_qdrant_client())
+#         result["foul_count"] = body.foul_count
+#         # return new_summary, recent_msg_ids, chat_session_id
+#         return result
+#     except ChatBlockedError as e:
+#         detail = dict(e.detail)
+#         detail["foul_count"] = body.foul_count + 1
+#         raise HTTPException(status_code=e.status_code, detail=detail)
+#     except Exception as e:
+#         logger.exception("챗봇 응답 오류")
+#         raise HTTPException(status_code=500, detail=str(e))
 
 ########################################################################
 @router.post("/message/stream", summary="챗봇 메시지 전송 (스트리밍)")

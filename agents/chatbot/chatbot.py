@@ -86,7 +86,7 @@ classifier = BiasClassifier()
 # Re-export symbols the API layer imports directly.
 __all__ = [
     "ChatBlockedError",
-    "handle_chat_request",
+    # "handle_chat_request",
     "handle_chat_request_stream",
     "new_chat_card_recommendations",
     "generate_recommend_message",
