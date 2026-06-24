@@ -14,12 +14,14 @@ from agents.bias_check import BiasClassifier, check_ai_bias, check_content_bias
 from agents.hate_detection import run_hate_detection, llm_profanity_check
 
 from .llm import (
+    check_eligibility_info,
     check_message_card_consistency,
     classify_user_intent,
     compress_history,
     generate_answer_tool,
     generate_answer_tool_stream,
     generate_clarifying_question,
+    generate_missing_info_question,
     generate_recommend_message,
     generate_recommend_reason,
 )
@@ -51,6 +53,14 @@ _RECOMMEND_REASON_KEYWORDS = {
     "추천 이유", "왜 나한테", "왜 내게",
 }
 
+_ELIGIBILITY_KEYWORDS = {
+    "받을수있", "해당되는", "해당돼", "해당하나요", "해당되나요", "해당될까",
+    "나도가능", "나도받을", "나도해당",
+    "자격되", "자격이되", "자격있",
+    "조건에맞", "조건맞아", "조건충족",
+    "신청할수있", "신청가능", "대상이되",
+}
+
 def _query_signals_recommendation(query: str) -> bool:
     """Return True only if the query contains explicit recommendation-seeking language."""
     q = query.strip()
@@ -60,6 +70,15 @@ def _query_signals_recommend_reason(query: str) -> bool:
     """Return True only if the query is asking WHY a card was recommended."""
     q = query.strip()
     return any(kw in q for kw in _RECOMMEND_REASON_KEYWORDS)
+
+def _query_signals_eligibility_check(query: str) -> bool:
+    """Return True if the query is asking whether the user personally qualifies/is eligible.
+
+    Whitespace-insensitive: Korean spacing around words like "해당되는" / "해당 되는" /
+    "해당이 되는" is inconsistent in casual typing, so spaces are stripped before matching.
+    """
+    q = "".join(query.split())
+    return any(kw in q for kw in _ELIGIBILITY_KEYWORDS)
 
 _sync_openai_client = OpenAI()
 classifier = BiasClassifier()
@@ -107,6 +126,33 @@ async def _handle_card_inquiry(
         logger.info("[6/6][card_inquiry] Clarifying question: '%s'", clarifying_q)
         return {"routing": "card_inquiry", "answer": clarifying_q}
 
+    total_tokens = 0
+
+    # ── Personal eligibility check ────────────────────────────────────────────
+    # If the user is asking "나는 받을 수 있어?"-style questions, first verify we
+    # actually have the personal facts needed to give a specific answer, rather
+    # than letting the LLM fall back to a vague restatement of the card.
+    if _query_signals_eligibility_check(user_query):
+        logger.info("[6/6][card_inquiry] Eligibility-style question detected — checking known user info...")
+        eligibility = await check_eligibility_info(
+            user_query=user_query,
+            card_context=card_context,
+            user_profile_text=user_profile_text,
+            chat_history=chat_history,
+        )
+        logger.info("[6/6][card_inquiry] Eligibility check: status=%s missing_fields=%s",
+                    eligibility["status"], eligibility.get("missing_fields"))
+        if eligibility["status"] == "missing_info":
+            missing_q = await generate_missing_info_question(
+                card_context=card_context,
+                missing_fields=eligibility.get("missing_fields", []),
+            )
+            logger.info("[6/6][card_inquiry] Missing-info question: '%s'", missing_q)
+            return {"routing": "card_inquiry", "answer": missing_q, "prompt_tokens": total_tokens}
+        is_personal_query = True
+    else:
+        is_personal_query = False
+
     logger.info("[6/6][card_inquiry] Searching policy docs for extra context...")
     extra_context = await search_policy_docs(
         user_query,
@@ -123,6 +169,8 @@ async def _handle_card_inquiry(
             context=card_context,
             extra_context=extra_context or None,
             chat_history=chat_history,
+            user_profile_text=user_profile_text,
+            is_personal_query=is_personal_query,
         )
         total_tokens += generation["prompt_tokens"]
         candidate = generation["answer"]
@@ -330,13 +378,14 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         logger.info("[4/6] No card_id provided, skipping card context fetch.")
 
     # ── Classify intent ───────────────────────────────────────────────────────
-    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | last_2_user_msgs=%s",
+    # Last few full turns (both user and assistant, chronological) — gives the classifier
+    # the assistant's preceding reply so it can tell when the current message is a
+    # context-dependent follow-up ("그거 어디서 신청해?") rather than standalone small-talk.
+    recent_turns = chat_history[-4:]
+    logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | recent_turns=%s",
                 (payload.get("user_profile_text") or "")[:100],
                 payload.get("seen_card_ids"),
-                [m.get("content", "")[:60] for m in (([msg for msg in chat_history if msg.get("role") == "user"])[-2:])])
-    # Filter the list to only include user messages
-    user_messages = [msg for msg in chat_history if msg.get("role") == "user"]
-    last_2_user_msgs = user_messages[-2:]
+                [f"{m.get('role')}:{(m.get('content') or '')[:60]}" for m in recent_turns])
 
     allow_recommend = _query_signals_recommendation(user_query)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
@@ -352,7 +401,7 @@ async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Di
         seen_card_ids=payload["seen_card_ids"],
         chat_session_id=payload["chat_session_id"],
         # daily life
-        last_2_user_msgs=last_2_user_msgs,
+        recent_turns=recent_turns,
         # card inquiry
         card_context=card_context,
         allow_recommend=allow_recommend,
@@ -508,8 +557,7 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         logger.info("[stream][4] no card_id — skipping card fetch")
 
     # ── Classify intent ───────────────────────────────────────────────────────
-    user_messages    = [m for m in chat_history if m.get("role") == "user"]
-    last_2_user_msgs = user_messages[-2:]
+    recent_turns = chat_history[-4:]
     allow_recommend        = _query_signals_recommendation(user_query)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
 
@@ -519,7 +567,7 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         user_profile_text=payload["user_profile_text"],
         seen_card_ids=payload["seen_card_ids"],
         chat_session_id=payload["chat_session_id"],
-        last_2_user_msgs=last_2_user_msgs,
+        recent_turns=recent_turns,
         card_context=card_context,
         allow_recommend=allow_recommend,
         allow_recommend_reason=allow_recommend_reason,
@@ -571,13 +619,16 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
                 category_id=category_id,
                 qdrant_client=qdrant_client,
             )
-            logger.info("[stream][6] streaming answer chunks")
+            is_personal_query = _query_signals_eligibility_check(user_query)
+            logger.info("[stream][6] streaming answer chunks | is_personal_query=%s", is_personal_query)
             answer_chunks: list[str] = []
             async for chunk in generate_answer_tool_stream(
                 user_query=user_query,
                 context=card_context,
                 extra_context=extra_context or None,
                 chat_history=chat_history,
+                user_profile_text=payload.get("user_profile_text") or "",
+                is_personal_query=is_personal_query,
             ):
                 answer_chunks.append(chunk)
                 yield _sse({"type": "chunk", "text": chunk})
