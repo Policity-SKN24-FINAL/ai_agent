@@ -55,10 +55,15 @@ _PERSONAL_ANSWER_SYSTEM_CONTENT = (
     "Do NOT instead restate facts about the user as if they were the deciding factor for someone else.\n"
     "   - If the rule DOES depend on a personal condition (age/region/income/etc.), name the exact fact about "
     "THE RELEVANT SUBJECT that decided it. Do NOT restate the card's eligibility requirements as a general list.\n"
-    "3. Check the conversation history before writing anything: if a fact about THIS SAME SUBJECT was already "
-    "stated earlier, treat it as known and do not ask again. If the previous turn already gave this exact "
-    "verdict/reasoning for a DIFFERENT subject, do not copy that phrasing — write a fresh sentence that makes "
-    "clear this is about the new subject (e.g. by name) rather than reusing the same sentence structure.\n"
+    "3. Check the conversation history AND the current question itself before writing anything: users often "
+    "state the deciding facts inline in the very same message as the question (e.g. '결혼한지 10년 됐지만 33세면 "
+    "받을 수 있어?' states both marriage duration and age right there). If a fact about THIS SAME SUBJECT is "
+    "stated anywhere — in the current question, the profile, or earlier turns — treat it as known and never ask "
+    "a clarifying question about it, even if that fact disqualifies the subject; a disqualifying fact is still "
+    "a complete answer ('아쉽게도 조건에 맞지 않아요' + the reason), not a reason to ask again. If the previous turn "
+    "already gave this exact verdict/reasoning for a DIFFERENT subject, do not copy that phrasing — write a "
+    "fresh sentence that makes clear this is about the new subject (e.g. by name) rather than reusing the same "
+    "sentence structure.\n"
     "4. Do NOT include a source hyperlink. This is a conversational confirmation, not a policy explainer.\n"
     "5. This is a short conversational confirmation, not a full policy explanation — keep the ENTIRE answer "
     "under approximately 300-400 characters. Do not add unrelated extra information about the card.\n"
@@ -355,14 +360,30 @@ async def check_eligibility_info(
                         "these are the specific groups or situations the article calls out as differently affected. If "
                         "the eligibility rule is genuinely universal (applies to everyone, no personal condition gates "
                         "it), note that no personal facts are needed at all regardless of who the subject is.\n"
-                        "3. Check whether facts about THE IDENTIFIED SUBJECT (not necessarily the user) are already "
-                        "stated in the profile text (if the subject is the user) and/or conversation history.\n"
-                        "4. If enough is already known about the relevant subject to give a specific, non-generic "
-                        "answer — OR the rule is universal and no personal facts are needed — respond status='ready'.\n"
-                        "5. If not, respond status='missing_info' and list ONLY the specific missing facts or subgroup "
-                        "choices as short Korean phrases, phrased for the actual subject if it's a third party "
-                        "(e.g. '어머니의 거주 지역', '친구분의 나이') — for a policy card these look like '거주 지역', '나이'; for a "
-                        "news card these look like the actual subgroups named in the text, e.g. '1형 당뇨 환자 여부'.\n\n"
+                        "3. For EACH distinguishing criterion the card requires (age, region, marital/marriage-duration "
+                        "status, income, subgroup, etc.), independently check whether a value for THE IDENTIFIED "
+                        "SUBJECT is already stated ANYWHERE available to you: the profile text (if the subject is the "
+                        "user), the conversation history, OR the current question itself. Users very often state "
+                        "several relevant facts inline in the same message as the question (e.g. '결혼한지 10년 됐지만 "
+                        "33세면 받을 수 있어?' states both marriage duration and age; a profile text line like '거주지: "
+                        "전라남도 구례군' states region even though the region named is not the one the card requires). "
+                        "Read the current question AND the profile text carefully — a criterion only counts as missing "
+                        "if NO value for it appears anywhere, not merely because the stated value fails to satisfy "
+                        "the card's requirement.\n"
+                        "4. A criterion with a KNOWN value is fully resolved even when that value DISQUALIFIES the "
+                        "subject — never list it as missing, and never ask to reconfirm it, just because it conflicts "
+                        "with or fails the eligibility rule. For example: a stated residence of '전라남도 구례군' against a "
+                        "card that requires '부산시 거주' is a known (disqualifying) fact, not a missing one; a stated "
+                        "marriage duration of 10 years against a rule of '혼인 7년 이내' is likewise known, not missing. "
+                        "Only list a criterion as missing if it is truly never mentioned at all.\n"
+                        "5. If every criterion has a known value (whether qualifying or disqualifying) — OR the rule "
+                        "is universal and no personal facts are needed at all — respond status='ready'. The answer "
+                        "may be 'no, you don't qualify' — that is still a complete, specific answer.\n"
+                        "6. Only if at least one criterion has truly no stated value anywhere, respond "
+                        "status='missing_info' and list ONLY those genuinely unstated facts or subgroup choices as "
+                        "short Korean phrases, phrased for the actual subject if it's a third party (e.g. '어머니의 거주 "
+                        "지역', '친구분의 나이') — for a policy card these look like '거주 지역', '나이'; for a news card these "
+                        "look like the actual subgroups named in the text, e.g. '1형 당뇨 환자 여부'.\n\n"
                         "Respond ONLY with valid JSON, no markdown fences:\n"
                         '{"status": "ready"|"missing_info", "missing_fields": ["..."]}'
                     ),
@@ -390,10 +411,20 @@ async def check_eligibility_info(
         return {"status": "ready", "missing_fields": []}
 
 
-async def generate_missing_info_question(card_context: str, missing_fields: List[str]) -> str:
+async def generate_missing_info_question(
+    card_context: str,
+    missing_fields: List[str],
+    user_query: str = "",
+    chat_history: Optional[List[Dict]] = None,
+) -> str:
     """Ask a short, warm Korean question for the specific facts/subgroups needed to answer
     a personal relevance/eligibility question, for either a policy card or a news card."""
     fields_str = ", ".join(missing_fields) if missing_fields else "관련 개인 정보"
+    transcript = "\n".join(
+        f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+        for m in (chat_history or [])
+        if isinstance(m, dict)
+    ) or "(없음)"
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -405,6 +436,10 @@ async def generate_missing_info_question(card_context: str, missing_fields: List
                         "The user asked whether something personally applies to them (a policy benefit, OR a news topic "
                         "that affects different subgroups differently), but you are missing specific facts needed to answer. "
                         "Write ONE short, warm Korean question asking ONLY about the missing facts/subgroups listed below. "
+                        "Before writing the question, re-read the user's current message and the conversation history: "
+                        "if the user already stated a fact inline (e.g. their age, marriage duration, region), do NOT "
+                        "ask about that fact again even if it appears in the missing-facts list — only ask about facts "
+                        "that are genuinely absent from what they already said. "
                         "If the missing items are subgroups from a news article (e.g. '1형 당뇨 환자 여부', '고령층 보호자 여부'), "
                         "phrase it as offering those specific options, e.g. '혹시 1형 당뇨를 앓고 계신가요, 아니면 고령층 보호자분이신가요?' "
                         "If the missing items are policy criteria (e.g. '거주 지역', '나이'), ask for those facts directly. "
@@ -415,7 +450,12 @@ async def generate_missing_info_question(card_context: str, missing_fields: List
                 },
                 {
                     "role": "user",
-                    "content": f"Card context:\n{card_context}\n\nMissing facts needed: {fields_str}",
+                    "content": (
+                        f"Card context:\n{card_context}\n\n"
+                        f"Conversation history:\n{transcript}\n\n"
+                        f"Current question: {user_query or '(없음)'}\n\n"
+                        f"Missing facts needed: {fields_str}"
+                    ),
                 },
             ],
             temperature=0.5,
