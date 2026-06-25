@@ -126,9 +126,12 @@ def _build_rag_query(policy_title: str, stance: str, msg_type: str,
     # Fix C: stance_hint 제거 — 범용어가 임베딩을 복지/지원 쪽으로 끌어당기는 문제 방지
     # stance 방향성은 프롬프트 규칙이 담당하므로 검색 쿼리엔 policy_title만 사용
     if msg_type in ("rebuttal", "response", "extra_rebuttal", "extra_response"):
-        opponent = "con" if stance == "pro" else "pro"
+        # 내 측(stance)이 아닌 바로 전 발언을 검색 쿼리에 반영.
+        # user 발언(participant=="user")도 상대로 포함해야 함 (AI vs User 버그 방지).
         for msg in reversed(history):
-            if msg["participant"] == opponent:
+            if msg["participant"] in ("system", stance):
+                continue
+            if msg.get("content"):
                 return f"{policy_title} {msg['content'][:150]}"
 
     return policy_title
@@ -204,10 +207,19 @@ def _build_history(messages: list) -> str:
 
 
 def _get_last_opponent_speech(history: list, my_side: str) -> str:
-    """상대방의 가장 최근 발언 전문 반환 (rebuttal/response 시 직접 인용용)."""
-    opponent = "con" if my_side == "pro" else "pro"
+    """
+    '바로 전 상대 발언' 전문 반환 (rebuttal/response 시 직접 인용용).
+
+    my_side(= 현재 발언자, "pro"|"con")가 아닌 가장 최근 발언을 반환한다.
+    AI vs User 모드에선 상대가 participant=="user"일 수 있으므로
+    pro/con으로 한정하지 않는다. (과거엔 user 발언을 못 잡아 반박 대상이 비어
+    AI가 유저 말을 무시하고 반박하던 버그가 있었음)
+    """
     for msg in reversed(history):
-        if msg["participant"] == opponent and msg["msg_type"] in ("argument", "rebuttal", "response", "position"):
+        if msg["participant"] in ("system", my_side):
+            continue
+        if msg["msg_type"] in ("argument", "rebuttal", "response", "position",
+                               "extra_rebuttal", "extra_response"):
             return msg["content"]
     return ""
 
@@ -243,7 +255,7 @@ def _build_user_content(msg_type: str, history: list, my_side: str,
     parts.append(
         f"[지시]\n{instruction}\n\n"
         "반드시 아래 JSON 형식으로만 응답하세요:\n"
-        '{"speech": "발언 내용 (출처 포함)", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
+        '{"speech": "발언 내용", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
     )
 
     return "\n\n".join(parts)
