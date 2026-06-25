@@ -9,7 +9,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import models
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
@@ -78,60 +78,30 @@ def fetch_card_by_id(card_id: str, collection_name: str = "policity_cards", qdra
 
 def new_chat_card_recommendations(
     user_profile_text: str,
-    seen_card_ids: Optional[list[int]] = None,
     qdrant_client: Optional[Any] = None,
     top_k: int = 3,
+    seen_card_ids: Optional[list] = None,
 ) -> Dict[str, Any]:
+    seen_ids = {str(cid) for cid in (seen_card_ids or [])}
     query_vector = embed(user_profile_text)
 
-    # Fetch extra candidates so reranker has room to work (#9)
-    candidates_k = top_k * 2
-
-    search_filter = (
-        Filter(
-            must_not=[
-                FieldCondition(key="card_id", match=MatchAny(any=seen_card_ids))
-            ]
-        )
-        if seen_card_ids
-        else None
-    )
     hits = qdrant_client.search(
         collection_name="policity_cards",
         query_vector=query_vector,
-        query_filter=search_filter,
-        limit=candidates_k,
+        limit=top_k + len(seen_ids),
         with_payload=True,
     )
+    hits = [h for h in hits if str(h.payload.get("card_id", h.id)) not in seen_ids][:top_k]
 
-    # Rerank candidates using cross-encoder (#9)
-    reranker = _get_reranker()
-    if reranker and hits:
-        pairs = [
-            (user_profile_text, hit.payload.get("content", hit.payload.get("title", "")))
-            for hit in hits
-        ]
-        scores = reranker.predict(pairs)
-        hits = [h for _, h in sorted(zip(scores, hits), key=lambda x: x[0], reverse=True)]
-
-    hits = hits[:top_k]
-
-    # Fallback: pad to top_k using best-scoring cards (seen cards included)
+    # Fallback: pad to top_k using best-scoring cards (excluding seen cards)
     if len(hits) < top_k:
-        already_chosen_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
+        already_chosen_ids = {str(h.payload.get("card_id", h.id)) for h in hits} | seen_ids
         fallback_hits = qdrant_client.search(
             collection_name="policity_cards",
             query_vector=query_vector,
             limit=max(top_k * 10, 50),
             with_payload=True,
         )
-        if reranker and fallback_hits:
-            pairs = [
-                (user_profile_text, h.payload.get("content", h.payload.get("title", "")))
-                for h in fallback_hits
-            ]
-            scores = reranker.predict(pairs)
-            fallback_hits = [h for _, h in sorted(zip(scores, fallback_hits), key=lambda x: x[0], reverse=True)]
         for h in fallback_hits:
             if len(hits) >= top_k:
                 break
