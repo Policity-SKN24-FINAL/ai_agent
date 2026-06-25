@@ -243,7 +243,7 @@ def _build_user_content(msg_type: str, history: list, my_side: str,
     parts.append(
         f"[지시]\n{instruction}\n\n"
         "반드시 아래 JSON 형식으로만 응답하세요:\n"
-        '{"speech": "발언 내용 (출처 포함)", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
+        '{"speech": "발언 내용", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
     )
 
     return "\n\n".join(parts)
