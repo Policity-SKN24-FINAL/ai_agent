@@ -3,13 +3,19 @@ db/retriever.py
 Qdrant 기반 RAG 검색 — 단일 컬렉션 (policity_docs)
 
 컬렉션: policity_docs
-  doc_type 필드로 news / policy / bill 구분
+  실제 DB 스키마:
+    chunk_text   : 청크 본문
+    data_title   : 기사 제목
+    press        : 언론사
+    published_at : 발행일
+    source_url   : 원문 URL
+    category_id  : 카테고리 (현재 뉴스만 존재)
 
 모델: ko-sroberta (jhgan/ko-sroberta-multitask, 768d dense)
 
 공개 함수:
-    retrieve_all(query, client, top_k, news_k, policy_k, bill_k) → List[Dict]
-    retrieve(query, client, doc_type, top_k) → List[Dict]
+    retrieve_all(query, client, top_k, ...) → List[Dict]
+    retrieve(query, client, top_k) → List[Dict]
 """
 from __future__ import annotations
 
@@ -17,12 +23,11 @@ import logging
 from typing import Dict, List, Optional
 
 from qdrant_client import QdrantClient
-from qdrant_client import models as qmodels
 
 logger = logging.getLogger(__name__)
 
-COLLECTION_NAME = "policity_docs"
-SCORE_THRESHOLD = 0.35   # 코사인 하한. 테스트 해보며 0.30~0.45 조정
+COLLECTION_NAME  = "policity_docs"
+SCORE_THRESHOLD  = 0.35   # 코사인 하한. 운영 로그 보며 0.30~0.45 조정
 _embedder = None
 
 
@@ -38,40 +43,45 @@ def _embed(query: str) -> List[float]:
     return _get_embedder().encode(query).tolist()
 
 
+def _normalize_point(r) -> Dict:
+    """
+    Qdrant 포인트를 통일된 dict로 변환.
+    실제 DB 필드명(chunk_text, data_title, press)을 내부 표준(content, title, publisher)으로 매핑.
+    반환 형태: {"content", "metadata", "score"}
+    """
+    payload = r.payload
+    content = payload.get("chunk_text", payload.get("content", ""))
+    metadata = {
+        "title":       payload.get("data_title", payload.get("title", "")),
+        "publisher":   payload.get("press", payload.get("publisher", "")),
+        "published_at": payload.get("published_at", ""),
+        "source_url":  payload.get("source_url", payload.get("url", "")),
+        "doc_type":    "news",   # 현재 DB는 뉴스만 존재
+        "category_id": payload.get("category_id"),
+    }
+    return {"content": content, "metadata": metadata, "score": r.score}
+
+
 def _search(
     client: QdrantClient,
     query_vec: List[float],
     top_k: int,
-    doc_type: Optional[str] = None,
 ) -> List[Dict]:
-    """단일 컬렉션에서 doc_type 필터 적용 검색"""
-    filters = None
-    if doc_type:
-        filters = qmodels.Filter(
-            must=[qmodels.FieldCondition(
-                key="doc_type",
-                match=qmodels.MatchValue(value=doc_type),
-            )]
-        )
-
+    """필터 없이 코사인 유사도 top_k 검색"""
     try:
-        # qdrant-client >= 1.7 + server >= 1.10: query_points 사용
         if hasattr(client, "query_points"):
             try:
                 resp = client.query_points(
                     collection_name=COLLECTION_NAME,
                     query=query_vec,
-                    query_filter=filters,
                     limit=top_k,
                     with_payload=True,
                 )
                 results = resp.points
             except Exception:
-                # server가 /query를 지원하지 않으면 search로 fallback
                 results = client.search(
                     collection_name=COLLECTION_NAME,
                     query_vector=query_vec,
-                    query_filter=filters,
                     limit=top_k,
                     with_payload=True,
                 )
@@ -79,43 +89,26 @@ def _search(
             results = client.search(
                 collection_name=COLLECTION_NAME,
                 query_vector=query_vec,
-                query_filter=filters,
                 limit=top_k,
                 with_payload=True,
             )
     except Exception as e:
-        logger.warning(f"검색 실패 [doc_type={doc_type}]: {e}")
+        logger.warning(f"검색 실패: {e}")
         return []
 
-    return [
-        {
-            "content":  r.payload.get("content", ""),
-            "metadata": {k: v for k, v in r.payload.items() if k != "content"},
-            "score":    r.score,
-        }
-        for r in results
-    ]
+    return [_normalize_point(r) for r in results]
 
 
 def retrieve(
     query: str,
     client: QdrantClient,
-    doc_type: Optional[str] = None,
+    doc_type: Optional[str] = None,   # 하위 호환용 — 현재 미사용
     top_k: int = 5,
 ) -> List[Dict]:
-    """
-    단일 컬렉션 검색.
-
-    Parameters
-    ----------
-    query    : 검색 쿼리
-    client   : QdrantClient
-    doc_type : "news" | "policy" | "bill" | None (전체)
-    top_k    : 반환 개수
-    """
+    """단일 컬렉션 검색."""
     try:
         vec = _embed(query)
-        return _search(client, vec, top_k, doc_type)
+        return _search(client, vec, top_k)
     except Exception as e:
         logger.warning(f"retrieve 실패: {e}")
         return []
@@ -128,19 +121,18 @@ def retrieve_all(
     news_k: int = 3,
     policy_k: int = 3,
     bill_k: int = 3,
-    **kwargs,  # model_key, openai_client 등 호환성 인자 무시
+    **kwargs,  # 호환성 인자 무시
 ) -> List[Dict]:
     """
-    뉴스·정책·법안 각각 검색 후 score 내림차순 병합.
+    score 내림차순 검색 후 threshold 필터링.
+    현재 DB는 뉴스만 있으므로 news_k + policy_k + bill_k 합산을 후보로 검색.
 
     Parameters
     ----------
     query    : 검색 쿼리
     client   : QdrantClient
     top_k    : 최종 반환 개수
-    news_k   : 뉴스 검색 개수
-    policy_k : 정책 검색 개수
-    bill_k   : 법안 검색 개수
+    news_k / policy_k / bill_k : 하위 호환용 (합산해서 후보 수로 사용)
     """
     try:
         vec = _embed(query)
@@ -148,17 +140,19 @@ def retrieve_all(
         logger.warning(f"임베딩 실패: {e}")
         return []
 
-    results: List[Dict] = []
+    candidate_k = news_k + policy_k + bill_k
 
-    for doc_type, k in [("news", news_k), ("policy", policy_k), ("bill", bill_k)]:
-        try:
-            hits = _search(client, vec, k, doc_type)
-            # 점수 하한 미만 제거 — 주제 무관 저점수 문서 차단
-            hits = [h for h in hits if h.get("score", 0.0) >= SCORE_THRESHOLD - 1e-9]
-            logger.info(f"retrieve_all [{doc_type}] top_score={hits[0]['score']:.3f} kept={len(hits)}" if hits else f"retrieve_all [{doc_type}] kept=0 (all below threshold)")
-            results.extend(hits)
-        except Exception as e:
-            logger.warning(f"retrieve_all [{doc_type}] 실패: {e}")
+    try:
+        hits = _search(client, vec, candidate_k)
+        # Fix A: 점수 하한 미만 제거 — 주제 무관 저점수 문서 차단
+        hits = [h for h in hits if h.get("score", 0.0) >= SCORE_THRESHOLD - 1e-9]
+        logger.info(
+            f"retrieve_all top_score={hits[0]['score']:.3f} kept={len(hits)}"
+            if hits else "retrieve_all kept=0 (all below threshold)"
+        )
+    except Exception as e:
+        logger.warning(f"retrieve_all 실패: {e}")
+        return []
 
-    results.sort(key=lambda x: x["score"], reverse=True)
-    return results[:top_k]
+    hits.sort(key=lambda x: x["score"], reverse=True)
+    return hits[:top_k]
