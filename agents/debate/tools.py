@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Dict, List
 
 from openai import OpenAI
@@ -252,24 +253,70 @@ def _build_user_content(msg_type: str, history: list, my_side: str,
         )
 
     # 4. 발언 지시 + JSON 응답 형식 요청
+    #    단락 규칙은 system 규칙 끝에 묻혀 잘 안 지켜지므로 여기(지시 직전)에서 한 번 더,
+    #    그리고 JSON 안전을 위해 줄바꿈을 반드시 \\n 으로 이스케이프하도록 명시한다.
     parts.append(
         f"[지시]\n{instruction}\n\n"
+        "[형식 규칙]\n"
+        "- speech는 반드시 두 단락으로 작성하고, 두 단락 사이는 줄바꿈으로 구분하세요.\n"
+        "- JSON 문자열 안에서 줄바꿈은 실제 개행이 아니라 반드시 \\n 으로 표기하세요.\n"
+        "  예: \"speech\": \"첫째 단락 내용.\\n둘째 단락 내용.\"\n\n"
         "반드시 아래 JSON 형식으로만 응답하세요:\n"
-        '{"speech": "발언 내용", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
+        '{"speech": "첫째 단락.\\n둘째 단락.", "key_arguments": ["핵심 논거1", "핵심 논거2", "핵심 논거3"]}'
     )
 
     return "\n\n".join(parts)
 
 
 def _parse_speech_response(raw: str) -> tuple[str, list[str]]:
-    """LLM 응답에서 speech와 key_arguments 추출. 파싱 실패 시 raw 전체를 speech로."""
+    """
+    LLM 응답에서 speech와 key_arguments 추출.
+
+    모델이 speech 안에 단락 구분 '리터럴 개행'을 넣으면 기본 json.loads는
+    제어문자 거부로 실패한다(→ 과거엔 raw 전체를 speech로 반환해 JSON 찌꺼기 노출 +
+    단락 깨짐 + key_arguments 유실). 이를 막기 위해:
+      1) 코드펜스(```json ... ```) 제거
+      2) strict=False 로 리터럴 개행 허용 파싱
+      3) 그래도 실패하면 정규식으로 speech 값만 추출
+    """
+    text = raw.strip()
+
+    # 1) 코드펜스 제거
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+
+    # 2) strict=False 파싱 (리터럴 개행 허용)
     try:
-        data = json.loads(raw)
-        speech = data.get("speech", raw)
+        data = json.loads(text, strict=False)
+        speech = data.get("speech", text)
         args   = [str(a) for a in data.get("key_arguments", [])]
         return speech, args
     except Exception:
-        return raw, []
+        pass
+
+    # 3) 정규식 폴백 — speech 값만이라도 살린다 (정상 종료된 JSON)
+    m = re.search(r'"speech"\s*:\s*"(.*?)"\s*(?:,\s*"key_arguments"|\}\s*$)',
+                  text, re.DOTALL)
+    if m:
+        return _unescape(m.group(1)).strip(), []
+
+    # 4) 닫는 따옴표 없이 잘린 경우 — '"speech": "' 이후를 본문으로 간주
+    m = re.search(r'"speech"\s*:\s*"', text)
+    if m:
+        speech = text[m.end():]
+        # 뒤쪽에 key_arguments 흔적이 있으면 잘라낸다
+        speech = re.split(r'"\s*,\s*"key_arguments"', speech)[0]
+        speech = speech.rstrip().rstrip('"}').rstrip()
+        return _unescape(speech).strip(), []
+
+    # 5) 최후 폴백 — 그대로 반환
+    return text, []
+
+
+def _unescape(s: str) -> str:
+    """JSON 이스케이프(\\n, \\", \\\\) 복원."""
+    return s.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
 
 
 # ════════════════════════════════════════════════════════════════════════════
