@@ -98,8 +98,7 @@ ChatResponse = Annotated[
 
 class RecommendationRequest(BaseModel):
     user_id: int
-    user_profile_text: str
-    seen_card_ids: list[int] = []
+    category_names: list[str]
     top_k: int = 3
     chat_summary: Optional[str] = None
 
@@ -181,13 +180,14 @@ async def recommend_cards(body: RecommendationRequest):
     관련 카드를 검색해 반환합니다. (첫 채팅 / 신규 세션 전용)
     """
     try:
-        logger.info("[recommendations] START | user_id=%s | top_k=%s | seen_card_ids=%s | user_profile_text='%s'",
-                    body.user_id, body.top_k, body.seen_card_ids, (body.user_profile_text or "")[:100])
+        logger.info("[recommendations] START | user_id=%s | top_k=%s | category_names=%s",
+                    body.user_id, body.top_k, body.category_names)
+
+        user_profile_text = ", ".join(body.category_names)
 
         logger.info("[recommendations] Searching Qdrant for matching cards...")
         raw = new_chat_card_recommendations(
-            user_profile_text=body.user_profile_text,
-            seen_card_ids=body.seen_card_ids,
+            user_profile_text=user_profile_text,
             top_k=3,
             qdrant_client=_get_qdrant_client(),
         )
@@ -224,7 +224,7 @@ async def recommend_cards(body: RecommendationRequest):
         ]
 
         logger.info("[recommendations] Generating recommendation message...")
-        message = await generate_recommend_message(body.user_profile_text, hits_titles_combined, card_summaries, chat_summary=body.chat_summary)
+        message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries, chat_summary=body.chat_summary)
         logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
 
         consistent = await check_message_card_consistency(message, card_summaries)
