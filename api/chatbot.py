@@ -7,6 +7,7 @@ POST /chat/recommendations  — 첫 채팅 카드 추천
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
@@ -186,7 +187,8 @@ async def recommend_cards(body: RecommendationRequest):
         user_profile_text = ", ".join(body.category_names)
 
         logger.info("[recommendations] Searching Qdrant for matching cards...")
-        raw = new_chat_card_recommendations(
+        raw = await asyncio.to_thread(
+            new_chat_card_recommendations,
             user_profile_text=user_profile_text,
             top_k=3,
             qdrant_client=_get_qdrant_client(),
@@ -227,13 +229,16 @@ async def recommend_cards(body: RecommendationRequest):
         message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries, chat_summary=body.chat_summary)
         logger.info("[recommendations] Message preview='%s'", (message or "")[:100])
 
-        consistent = await check_message_card_consistency(message, card_summaries)
-        if not consistent:
-            logger.warning(
-                "[recommendations] MISMATCH — message does not match cards | "
-                "user_id=%s | message='%s' | cards=%s",
-                body.user_id, message, hits_titles_combined,
-            )
+        async def _log_consistency_check():
+            consistent = await check_message_card_consistency(message, card_summaries)
+            if not consistent:
+                logger.warning(
+                    "[recommendations] MISMATCH — message does not match cards | "
+                    "user_id=%s | message='%s' | cards=%s",
+                    body.user_id, message, hits_titles_combined,
+                )
+
+        asyncio.create_task(_log_consistency_check())
 
         logger.info("[recommendations] DONE | user_id=%s | total=%d", body.user_id, len(hits))
         return RecommendationResponse(
