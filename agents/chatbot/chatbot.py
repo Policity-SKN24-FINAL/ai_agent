@@ -146,6 +146,8 @@ async def _handle_card_inquiry(
             missing_q = await generate_missing_info_question(
                 card_context=card_context,
                 missing_fields=eligibility.get("missing_fields", []),
+                user_query=user_query,
+                chat_history=chat_history,
             )
             logger.info("[6/6][card_inquiry] Missing-info question: '%s'", missing_q)
             return {"routing": "card_inquiry", "answer": missing_q, "prompt_tokens": total_tokens}
@@ -629,6 +631,8 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
                     missing_info_answer = await generate_missing_info_question(
                         card_context=card_context,
                         missing_fields=eligibility.get("missing_fields", []),
+                        user_query=user_query,
+                        chat_history=chat_history,
                     )
 
             if missing_info_answer is not None:
