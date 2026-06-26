@@ -9,7 +9,7 @@ services:
       - "127.0.0.1:8001:8001"
     volumes:
       # (requirements.txt 변경 시에만 --build 필요)
-      - .:/app    # 소스 bind-mount: 호스트 코드 수정 → restart 만으로 반영(재빌드 불필요)
+      # - .:/app    # 소스 bind-mount: 호스트 코드 수정 → restart 만으로 반영(재빌드 불필요)
       # LangGraph SQLite checkpoint 영속 (위 bind-mount 위에 덮어써 /app/checkpoints 는 named volume 유지)
       
       - checkpoint_volume:/app/checkpoints
