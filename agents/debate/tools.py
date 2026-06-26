@@ -319,6 +319,47 @@ def _unescape(s: str) -> str:
     return s.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
 
 
+def _resolve_debate_topic(policy: dict) -> tuple[str, str, str]:
+    """
+    policy_card에서 토론 주제를 해석해 (full_topic, pro_side, con_side) 반환.
+
+    - full_topic : 필터·요약용 '전체 주제' (debate_topic 우선, 없으면 card title)
+    - pro_side / con_side : RAG·프롬프트용 '진영별 입장 문구'
+        · debate_topic이 'A다 vs B다' 형식이면 → pro=A(좌), con=B(우)  (프론트 표시와 동일)
+        · vs가 없거나 debate_topic이 비면 → 양측 모두 full_topic (폴백: 기존 title 동작)
+    """
+    title = (policy.get("title") or "").strip()
+    topic = (policy.get("debate_topic") or "").strip()
+    full  = topic or title
+    if topic:
+        parts = re.split(r"\s+vs\.?\s+", topic, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            return full, parts[0].strip(), parts[1].strip()
+    return full, full, full
+
+
+def _stance_prompt_vars(stance: str, policy: dict) -> tuple[str, str, str]:
+    """
+    시스템 프롬프트용 (debate_topic_line, my_position) 과 RAG 검색 시드 반환.
+    stance: "pro" | "con"
+    Returns: (debate_topic_line, my_position, rag_seed)
+    """
+    full_topic, pro_side, con_side = _resolve_debate_topic(policy)
+    is_vs   = pro_side != con_side          # vs 분리 성공 여부
+    my_side = pro_side if stance == "pro" else con_side
+    side_kr = "찬성(PRO)" if stance == "pro" else "반대(CON)"
+
+    if is_vs:
+        debate_topic_line = f"이 토론의 쟁점: {full_topic}"
+        my_position       = f"당신({side_kr})이 옹호할 입장: 「{my_side}」 — 이 입장만 일관되게 대변하세요."
+        rag_seed          = my_side
+    else:
+        debate_topic_line = f"토론 주제: {full_topic}"
+        my_position       = f"당신은 이 주제에 대해 {side_kr} 입장을 옹호합니다."
+        rag_seed          = full_topic
+    return debate_topic_line, my_position, rag_seed
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # ProAgent — 찬성 측 발언 생성
 # ════════════════════════════════════════════════════════════════════════════
@@ -341,9 +382,10 @@ class ProAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
+        debate_topic_line, my_position, rag_seed = _stance_prompt_vars("pro", policy)
         if msg_type == "argument":
             opinion_query, case_query = _generate_argument_query(
-                policy.get("title", ""), "pro", used_arguments,
+                rag_seed, "pro", used_arguments,
                 self.openai_client, self.llm_model,
             )
             opinion_sources = _search_evidence(opinion_query, self.vector_client,
@@ -353,7 +395,7 @@ class ProAgent:
             sources = _dedup_sources(opinion_sources + case_sources)[:5]
             logger.info(f"[ProAgent RAG] opinion={opinion_query[:60]} | case={case_query[:60]}")
         else:
-            query = _build_rag_query(policy.get("title", ""), "pro", msg_type, history)
+            query = _build_rag_query(rag_seed, "pro", msg_type, history)
             sources = _search_evidence(query, self.vector_client,
                                        self.openai_client, self.model_key)
             logger.info(f"[ProAgent RAG] query={query[:80]}")
@@ -363,6 +405,8 @@ class ProAgent:
             "policy_background": str(policy.get("background", policy.get("CORE", "")))[:600],
             "policy_summary":    " ".join(policy.get("summary_points", []))[:300],
             "evidence":          evidence_text,
+            "debate_topic_line": debate_topic_line,
+            "my_position":       my_position,
         }
         system = (PRO_SYSTEM_EASY if difficulty == "easy" else PRO_SYSTEM_HARD).format(**prompt_kwargs)
         instruction  = PRO_MSG_TYPE_INSTRUCTION.get(msg_type, "")
@@ -399,9 +443,10 @@ class ConAgent:
         Returns: (speech, sources, key_arguments)
         """
         used_arguments = used_arguments or []
+        debate_topic_line, my_position, rag_seed = _stance_prompt_vars("con", policy)
         if msg_type == "argument":
             opinion_query, case_query = _generate_argument_query(
-                policy.get("title", ""), "con", used_arguments,
+                rag_seed, "con", used_arguments,
                 self.openai_client, self.llm_model,
             )
             opinion_sources = _search_evidence(opinion_query, self.vector_client,
@@ -411,7 +456,7 @@ class ConAgent:
             sources = _dedup_sources(opinion_sources + case_sources)[:5]
             logger.info(f"[ConAgent RAG] opinion={opinion_query[:60]} | case={case_query[:60]}")
         else:
-            query = _build_rag_query(policy.get("title", ""), "con", msg_type, history)
+            query = _build_rag_query(rag_seed, "con", msg_type, history)
             sources = _search_evidence(query, self.vector_client,
                                        self.openai_client, self.model_key)
             logger.info(f"[ConAgent RAG] query={query[:80]}")
@@ -421,6 +466,8 @@ class ConAgent:
             "policy_background": str(policy.get("background", policy.get("CORE", "")))[:600],
             "policy_summary":    " ".join(policy.get("summary_points", []))[:300],
             "evidence":          evidence_text,
+            "debate_topic_line": debate_topic_line,
+            "my_position":       my_position,
         }
         system = (CON_SYSTEM_EASY if difficulty == "easy" else CON_SYSTEM_HARD).format(**prompt_kwargs)
         instruction  = CON_MSG_TYPE_INSTRUCTION.get(msg_type, "")
@@ -488,7 +535,7 @@ class SummaryAgent:
             USER_FEEDBACK_INSTRUCTION if has_user else NO_USER_FEEDBACK_INSTRUCTION
         )
         prompt = _SUMMARY_BASE.format(
-            policy_title=policy.get("title", ""),
+            policy_title=(policy.get("debate_topic") or policy.get("title", "")),
             transcript=transcript,
             user_feedback_instruction=user_feedback_instruction,
         )

@@ -23,6 +23,10 @@ _PRO_BASE = """\
 배경: {policy_background}
 요약: {policy_summary}
 
+[이번 토론의 쟁점]
+{debate_topic_line}
+{my_position}
+
 [관련 자료 (출처 표기에 활용)]
 {evidence}
 
@@ -69,6 +73,10 @@ _CON_BASE = """\
 제목: {policy_title}
 배경: {policy_background}
 요약: {policy_summary}
+
+[이번 토론의 쟁점]
+{debate_topic_line}
+{my_position}
 
 [관련 자료 (출처 표기에 활용)]
 {evidence}
