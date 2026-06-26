@@ -281,8 +281,17 @@ async def check_message_card_consistency(
         return True
 
 
-async def generate_clarifying_question(user_query: str, user_profile_text: str) -> str:
+async def generate_clarifying_question(
+    user_query: str,
+    user_profile_text: str,
+    chat_history: Optional[List[Dict]] = None,
+) -> str:
     """Generate a friendly clarifying question when no card context is available."""
+    transcript = "\n".join(
+        f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+        for m in (chat_history or [])
+        if isinstance(m, dict)
+    ) or "(없음)"
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -293,14 +302,17 @@ async def generate_clarifying_question(user_query: str, user_profile_text: str) 
                         "You are a friendly Korean political information assistant. "
                         "The user asked a question but hasn't selected a specific policy card. "
                         "Write ONE short, warm clarifying question in Korean to help narrow down what policy they're asking about. "
-                        "Use the user's profile interests and their query as context to make the question feel personal and relevant. "
+                        "Use the user's profile interests, conversation history, and their query as context to make the question feel personal and relevant. "
                         "Do NOT answer the question. Do NOT suggest specific card titles. "
                         "Reply with ONLY the question, no quotes, no extra text."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"User query: {user_query}\nUser interests: {user_profile_text}",
+                    "content": (
+                        f"Conversation history:\n{transcript}\n\n"
+                        f"User query: {user_query}\nUser interests: {user_profile_text}"
+                    ),
                 },
             ],
             temperature=0.7,

@@ -122,6 +122,7 @@ async def _handle_card_inquiry(
         clarifying_q = await generate_clarifying_question(
             user_query=user_query,
             user_profile_text=user_profile_text,
+            chat_history=chat_history,
         )
         logger.info("[6/6][card_inquiry] Clarifying question: '%s'", clarifying_q)
         return {"routing": "card_inquiry", "answer": clarifying_q}
@@ -611,6 +612,7 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             answer = await generate_clarifying_question(
                 user_query=user_query,
                 user_profile_text=payload.get("user_profile_text") or "",
+                chat_history=chat_history,
             )
             yield _sse({"type": "chunk", "text": answer})
         else:
@@ -709,6 +711,7 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         "prompt_tokens":    total_tokens,
         "foul_count":       payload.get("foul_count", 0),
         "daily_life_count": daily_life_count,
+        "chat_history":     chat_history,
     })
 
 
