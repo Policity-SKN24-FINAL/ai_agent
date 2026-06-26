@@ -609,6 +609,44 @@ async def generate_recommend_reason(user_profile_text: str, card_context: str) -
         return {"answer": "회원님의 관심사와 잘 맞는 카드라서 추천드렸어요!", "prompt_tokens": 0}
 
 
+_RECOMMEND_GATE_SYSTEM = (
+    "You decide whether a single Korean chat message is asking to be RECOMMENDED or SHOWN "
+    "something (a policy, benefit, or card) — e.g. asking what's good/useful/relevant for them, "
+    "asking for suggestions, or expressing a policy-relevant need/complaint (e.g. cost of living, "
+    "rent, jobs, welfare) that a recommended policy could address.\n\n"
+    "Answer YES if the message itself is asking for a recommendation/suggestion/listing of "
+    "options, OR is a policy-adjacent statement that a recommended policy/benefit could help with "
+    "(e.g. complaints about 월세/전세, 취업, 생활비, 금리, 세금, 복지, 의료, 교육, or other economic/social "
+    "hardship topics). Answer NO for: pure small talk with no policy relevance, a specific factual "
+    "question about a policy/card already being discussed (eligibility, deadlines, amounts, "
+    "application process for a NAMED topic), or a question naming a specific known topic rather "
+    "than asking what's out there.\n\n"
+    "Reply with ONLY YES or NO."
+)
+
+
+async def llm_signals_recommendation(user_query: str) -> bool:
+    """Semantic replacement for the old keyword-substring gate — decides whether the
+    current message should be allowed to be classified as a recommend intent at all.
+    Catches paraphrases and policy-adjacent statements (e.g. "월세가 너무 비싸") that the
+    keyword list missed because they don't contain explicit words like "추천"/"알려줘"."""
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": _RECOMMEND_GATE_SYSTEM},
+                {"role": "user", "content": user_query},
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        return verdict.startswith("YES")
+    except Exception as exc:
+        logger.warning("Recommend gate check failed (defaulting to False): %s", exc)
+        return False
+
+
 async def classify_user_intent(
     user_query: str,
     card_context: str,
@@ -630,40 +668,47 @@ async def classify_user_intent(
     last_2_user_msgs = [m for m in valid_recent_turns if m.get("role") == "user"][-2:]
     if allow_recommend:
         paths_ab = """
-    ### MANDATORY FIRST CHECK — Count casual messages
-    Before anything else, evaluate each of the 3 user messages (Last 2 + Current) independently:
-
-    A message is "casual" if it is purely personal small-talk with no policy relevance — e.g. food preferences, hobbies, personal feelings, greetings, or entertainment.
-
-    A message is "policy-adjacent" (NOT casual) if it touches any of the following, even as a complaint or passing remark:
+    ### Path B — "Interest Extraction"
+    Trigger: The Current message is "policy-adjacent" — i.e. it touches any of the following,
+    even as a complaint, passing remark, or a general request to be shown options:
     - Korean politics, legislation, bills, elections, political parties, or politicians
     - Economic hardship topics: 물가 (prices/inflation), 월세/전세/부동산 (rent/housing), 취업/실업 (employment), 금리 (interest rates), 세금 (taxes), 생활비 (cost of living)
     - Social issues: 교육 (education policy), 복지 (welfare), 의료 (healthcare), 환경 (environment), 청년 문제 (youth issues)
     - News events or any topic that a government policy card could address
+    - A general "what's out there for me / what's good for me to know" request with no specific
+      named topic — e.g. "나한테 맞는 정책 뭐 있을까?", "내가 알면 좋은 정책 뭐야?", "필요한 정책 좀 찾아줘",
+      "어떤 지원이 있을까?" — as opposed to a specific factual question about a named,
+      already-identified topic (e.g. "전세자금대출 조건이 뭐야?", "이거 신청 기간 언제까지야?", which are
+      Path C/card_inquiry instead, even with no Card Context present — see the note in Path C).
 
-    Count how many of the 3 messages are casual (not policy-adjacent).
+    This trigger does NOT depend on prior turns or how many previous messages were casual — judge
+    the Current message on its own. Small talk in earlier turns is irrelevant here.
 
-    - If ALL 3 are casual → **Path A** (do not read further, output Path A immediately).
-    - If the Last 2 are casual BUT the Current message is policy-adjacent → **Path B**.
-    - Otherwise → continue to Path C or Path D below.
+    Action: Check whether a SPECIFIC, searchable topic/keyword can be extracted from the current
+    message — e.g. "월세", "전세자금대출", "청년 일자리", "출산 지원금". A topic counts as specific
+    enough only if it names an actual subject area you could search policy documents for.
 
-    ---
+    - If a specific topic CAN be extracted (e.g. "월세가 너무 비싸" → "월세/주거비"):
+      - intent: "recommend_based_on_user_query"
+      - reply: "현재 관심: {extracted keywords}"
+      - reason: one sentence explaining what policy-adjacent topic was extracted.
 
-    ### Path A — "Profile Recommendation"
-    Trigger: ALL 3 messages (Last 2 + Current) are casual. This check is absolute — if all 3 are casual, always choose Path A regardless of Card Context.
+    - If the message is a maximally generic "what's good for me / what should I know" request
+      with NO specific topic at all — e.g. "내가 알면 좋은 정책 뭐야?", "나한테 맞는 정책 뭐 있을까?",
+      "정책 추천해줘", "필요한 정책 좀 찾아줘" — there is nothing to search for, so use the user's
+      profile instead:
+      - intent: "recommend_based_on_user_profile"
+      - reply: ""
+      - reason: one sentence confirming the request was too generic to extract a specific topic,
+        so the user's profile will be used instead.
 
-    - intent: "recommend_based_on_user_profile"
-    - reply: ""
-    - reason: one sentence confirming all 3 messages were casual small-talk with no policy relevance.
-
-    ### Path B — "Interest Extraction"
-    Trigger: Last 2 messages are casual, AND the Current message is policy-adjacent.
-
-    Action: Extract the key topic(s) from the current message as concise Korean keywords.
-
-    - intent: "recommend_based_on_user_query"
-    - reply: "현재 관심: {extracted keywords}"
-    - reason: one sentence explaining what policy-adjacent topic was extracted.
+    If the Current message is pure small talk (food, hobbies, feelings, greetings, entertainment,
+    with no policy relevance and no general "what's good for me" framing), do NOT use Path B —
+    continue to Path C and classify it as daily_life there, same as if recommendation intents were
+    unavailable. Do not try to count how many prior turns were also small talk and do not produce
+    "recommend_based_on_user_profile" yourself — a separate system outside this prompt already
+    tracks consecutive small-talk turns and will switch to a recommendation after enough of them
+    accumulate. Your job here is only to classify the Current message correctly, turn by turn.
 """
     else:
         paths_ab = """
@@ -687,18 +732,18 @@ async def classify_user_intent(
     ### INPUTS PROVIDED
     1. Card Context: Background information on the current topic the user is viewing.
     2. Recent Conversation: The last few turns of the chat (both USER and ASSISTANT messages, chronological), provided for context.
-    3. Last 2 User Messages: The user's previous two chat inputs specifically, extracted from Recent Conversation (used for the casual-message count below).
+    3. Last 2 User Messages: The user's previous two chat inputs specifically, extracted from Recent Conversation, provided as extra context only.
     4. Current User Message (user_query): The immediate message you must evaluate and possibly respond to.
 
     ### CONTEXT CONTINUITY RULE (apply before everything else)
     Before classifying the Current User Message on its own, check whether it is a short, context-dependent follow-up to the immediately preceding ASSISTANT message in Recent Conversation — e.g. it uses pronouns or bare references ("그거", "거기", "그럼 나는?", "거기 어디서 해?", "언제까지야?") and has no policy/topic keywords of its own. If so, DO NOT judge it in isolation: inherit the topic of that prior exchange. A short follow-up to a policy-adjacent exchange is itself policy-adjacent, even if it contains no policy keywords by itself.
 
-    ### ELIGIBILITY FOLLOW-UP RULE (apply before Path A/B/C)
+    ### ELIGIBILITY FOLLOW-UP RULE (apply before Path B/C)
     If the immediately preceding ASSISTANT message asked the user to confirm or provide a personal fact needed to judge eligibility for the Card Context (e.g. it asked about income/저소득층 여부, 거주 지역, 나이, 재학 여부, household type, etc.), and the Current User Message answers or states that fact — even as a plain statement with no question mark, e.g. "나 저소득층인데", "부산 살아요", "23살이에요" — this is NEVER "daily_life". It must be classified as "card_inquiry" with reply: "" so the eligibility-checking pipeline (which actually verifies the stated fact against the card's criteria) handles it, instead of being answered here as free conversation.
 {paths_ab}
 
     ### Path C — "Conversational Reply"
-    Conditions: Fewer than 3 of the 3 messages are casual — i.e. the current message OR at least one of the Last 2 messages is policy-adjacent. Only reach this path if Path A and Path B do not apply.
+    Conditions: Path B does not apply to the Current message — i.e. it's pure small talk with no policy relevance and no general "what's good for me" framing, OR it's a direct question about the Card Context or a specific named topic.
 
     Action: Reply naturally to the Current User Message.
 
@@ -734,7 +779,8 @@ async def classify_user_intent(
         f"{m['role'].upper()}: {m['content']}" for m in valid_recent_turns
     ) or "No previous messages."
 
-    # Last 2 user messages specifically — used for the mandatory casual-message count.
+    # Last 2 user messages specifically — extra context for the model, no longer load-bearing
+    # for any path-selection logic (Path A's casual-message count was removed).
     formatted_last_2 = "\n".join(f"- {m['content']}" for m in last_2_user_msgs) or "No previous messages."
 
     # Construct the user message payload

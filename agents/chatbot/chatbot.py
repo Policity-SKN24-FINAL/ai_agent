@@ -25,6 +25,7 @@ from .llm import (
     generate_missing_info_question,
     generate_recommend_message,
     generate_recommend_reason,
+    llm_signals_recommendation,
     generate_web_search_answer,
 )
 from .qdrant import (
@@ -483,13 +484,12 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     else:
         logger.info("[stream][4] no card_id — skipping card fetch")
 
-    # ── Compress history + classify intent ───────────────────────────────────
-    # compress_history only reads chat_history and classify_user_intent reads
-    # user_query/card_context/etc — neither depends on the other's result, so
-    # they're run concurrently. card_context retains its old meaning (truthy
-    # gate: "do we have a card at all?").
+    # ── Compress history + recommend gate (concurrent) ────────────────────────
+    # compress_history only reads chat_history and the recommend gate only reads
+    # user_query — neither depends on the other's result, so they're run
+    # concurrently. classify_user_intent needs the gate's result (allow_recommend),
+    # so it has to wait for that one specifically.
     recent_turns = chat_history[-4:]
-    allow_recommend        = _query_signals_recommendation(user_query) or _prior_turn_was_clarifying_question(chat_history)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
 
     async def _maybe_compress_history():
@@ -500,19 +500,26 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         logger.info("[stream][3] history compressed")
         return summary
 
-    logger.info("[stream][5] classifying intent allow_recommend=%s allow_recommend_reason=%s", allow_recommend, allow_recommend_reason)
-    new_summary, classification = await asyncio.gather(
+    async def _recommend_gate():
+        if _prior_turn_was_clarifying_question(chat_history):
+            return True
+        return await llm_signals_recommendation(user_query)
+
+    new_summary, allow_recommend = await asyncio.gather(
         _maybe_compress_history(),
-        classify_user_intent(
-            user_query=user_query,
-            user_profile_text=payload["user_profile_text"],
-            seen_card_ids=payload["seen_card_ids"],
-            chat_session_id=payload["chat_session_id"],
-            recent_turns=recent_turns,
-            card_context=full_card_context,
-            allow_recommend=allow_recommend,
-            allow_recommend_reason=allow_recommend_reason,
-        ),
+        _recommend_gate(),
+    )
+
+    logger.info("[stream][5] classifying intent allow_recommend=%s allow_recommend_reason=%s", allow_recommend, allow_recommend_reason)
+    classification = await classify_user_intent(
+        user_query=user_query,
+        user_profile_text=payload["user_profile_text"],
+        seen_card_ids=payload["seen_card_ids"],
+        chat_session_id=payload["chat_session_id"],
+        recent_turns=recent_turns,
+        card_context=full_card_context,
+        allow_recommend=allow_recommend,
+        allow_recommend_reason=allow_recommend_reason,
     )
 
     intent       = classification["intent"]
@@ -586,19 +593,28 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     else:
         clarifying_question_count = 0
 
-    # For recommend intents with no card_data: check policity_docs before trusting the
-    # raw Qdrant card-similarity match. new_chat_card_recommendations has no relevance
-    # threshold, so it always returns top_k cards even when none are actually about
-    # what the user asked (e.g. "서울시 청년 정책" pulling 전남/충남 cards). If
-    # policity_docs has nothing relevant either, fall back to DuckDuckGo instead of
-    # presenting weak card matches as if they were a real recommendation.
+    # For recommend_based_on_user_query specifically (a recommend tied to an extracted
+    # topic) with no card_data: check policity_docs before trusting the raw Qdrant
+    # card-similarity match. new_chat_card_recommendations has no relevance threshold,
+    # so it always returns top_k cards even when none are actually about what the user
+    # asked (e.g. "서울시 청년 정책" pulling 전남/충남 cards). If policity_docs has nothing
+    # relevant either, fall back to DuckDuckGo instead of presenting weak card matches
+    # as if they were a real recommendation.
+    #
+    # recommend_based_on_user_profile is deliberately excluded from this gate: it's used
+    # either for a maximally generic "what's good for me" ask with no extractable topic
+    # (classify_user_intent already only chooses this when there's no topic to search
+    # docs for) or for the daily_life_count>=3 escalation override below — in both cases
+    # there's no real query topic to check doc relevance against, so checking it would
+    # incorrectly divert a profile-based recommendation into a web-search answer about
+    # unrelated small-talk words.
     #
     # Exception: if the user explicitly asked for cards ("카드 추천", "다른 카드"), skip
     # this gate entirely — they want card recommendations specifically, not to be
     # informed about a topic, so policity_docs/DDG relevance is the wrong question to
     # ask here. Always run the actual recommendation in that case.
     recommend_web_fallback = False
-    if intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query") and not full_card_context:
+    if intent == "recommend_based_on_user_query" and not full_card_context:
         if _query_explicitly_requests_cards(user_query):
             logger.info("[stream][5] explicit card-recommendation request — skipping policity_docs/DDG gate")
         else:
