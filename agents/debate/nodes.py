@@ -280,8 +280,11 @@ def make_nodes(
         if not user_input:
             return {}
 
-        policy_title = state["policy_card"].get("title", "")
-        result = user_filter.check(user_input, policy_title)
+        # 주제이탈 판정 기준: card 제목이 아니라 '토론 주제(debate_topic)' 전체를 사용.
+        # (card_title은 "강좌신청"처럼 행정적 제목이라 정상 발언도 off_topic 오탐 발생)
+        _pc = state["policy_card"]
+        topic = _pc.get("debate_topic") or _pc.get("title", "") or ""
+        result = user_filter.check(user_input, topic)
 
         if not result["passed"]:
             logger.info(f"[사용자 입력 거부] type={result['violation_type']}")
