@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
@@ -24,14 +25,19 @@ from .llm import (
     generate_missing_info_question,
     generate_recommend_message,
     generate_recommend_reason,
+    generate_web_search_answer,
 )
 from .qdrant import (
     _build_card_context,
+    build_full_card_context,
+    build_eligibility_card_context,
+    build_recommend_reason_context,
     fetch_card_by_id,
     new_chat_card_recommendations,
     # recommend_cards_tool,
     search_policy_docs,
 )
+from .web_search import duckduckgo_search
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +72,16 @@ def _query_signals_recommendation(query: str) -> bool:
     q = query.strip()
     return any(kw in q for kw in _RECOMMEND_KEYWORDS)
 
+def _query_explicitly_requests_cards(query: str) -> bool:
+    """Return True if the user is explicitly asking for policy *cards* to be
+    recommended (e.g. "카드 추천", "다른 카드", "다른 카드 추천") rather than asking
+    an open informational question about a topic. These should always go straight
+    to card recommendation — skipping the policity_docs/DuckDuckGo gate — since the
+    user isn't asking to be informed about something, they're asking for cards.
+    """
+    q = query.strip()
+    return "카드" in q and _query_signals_recommendation(q)
+
 def _query_signals_recommend_reason(query: str) -> bool:
     """Return True only if the query is asking WHY a card was recommended."""
     q = query.strip()
@@ -80,8 +96,98 @@ def _query_signals_eligibility_check(query: str) -> bool:
     q = "".join(query.split())
     return any(kw in q for kw in _ELIGIBILITY_KEYWORDS)
 
+
+_PERSONAL_FACT_KEYWORDS = {
+    "거주", "소득", "저소득", "차상위", "기초생활", "나이", "가구", "재학",
+    "혼인", "결혼", "직업", "취업", "다문화", "한부모", "탈북",
+}
+
+
+def _prior_turn_was_eligibility_question(chat_history: Optional[list]) -> bool:
+    """Return True if the immediately preceding ASSISTANT turn looks like it was asking
+    the user for a personal fact (age/region/income/etc.) needed for an eligibility check.
+
+    Used to catch follow-up replies like "나 저소득층인데" or "부산 살아요" that answer such a
+    question as a plain statement — these carry no explicit eligibility keywords of their own,
+    so _query_signals_eligibility_check alone would miss them.
+    """
+    for m in reversed(chat_history or []):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") != "assistant":
+            return False
+        content = m.get("content") or ""
+        return "?" in content and any(kw in content for kw in _PERSONAL_FACT_KEYWORDS)
+    return False
+
+
+def _prior_turn_was_clarifying_question(chat_history: Optional[list]) -> bool:
+    """Return True if the immediately preceding ASSISTANT turn was the open-ended
+    "no card context yet" clarifying question from generate_clarifying_question().
+
+    Unlike _prior_turn_was_eligibility_question, this isn't about a specific personal
+    fact — it's a generic "which topic/situation are you asking about?" question. A
+    terse follow-up like "주거" is the user's answer to it, not a fresh standalone query,
+    so it should be treated as recommendation-narrowing input rather than re-classified
+    from scratch.
+    """
+    for m in reversed(chat_history or []):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") != "assistant":
+            return False
+        content = m.get("content") or ""
+        return content.strip().endswith("?")
+    return False
+
 _sync_openai_client = OpenAI()
 classifier = BiasClassifier()
+
+
+async def _generate_checked_web_search_answer(
+    user_query: str,
+    search_results: list,
+    user_profile_text: str,
+    chat_history: Optional[list],
+) -> str:
+    """Generate the DDG-grounded answer and run it through check_content_bias before
+    returning it, retrying up to MAX_BIAS_RETRIES times — DuckDuckGo content is
+    uncurated, unlike card/policity_docs content, so unlike the other answer
+    paths in this file it isn't safe to stream straight to the user unchecked.
+
+    Uses check_content_bias (the KR-ELECTRA classifier already used for card/news
+    content) rather than check_ai_bias — check_ai_bias judges debate-speech
+    neutrality against a political constitution and expects political content to
+    evaluate; for an apolitical DDG answer (e.g. "다른 카드 추천" pulling up generic
+    credit-card results) it fails with "정치적 내용이 없음" every time, exhausting
+    retries on content that was never actually biased.
+    """
+    answer = None
+    for attempt in range(MAX_BIAS_RETRIES + 1):
+        generation = await generate_web_search_answer(
+            user_query=user_query,
+            search_results=search_results,
+            user_profile_text=user_profile_text,
+            chat_history=chat_history,
+        )
+        candidate = generation["answer"]
+        bias_result = check_content_bias(candidate, classifier)
+        logger.info(
+            "[web_search] content bias check (attempt %d/%d): passed=%s label=%s confidence=%s",
+            attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("passed"),
+            bias_result.get("label"), bias_result.get("confidence"),
+        )
+        if bias_result.get("passed", True):
+            answer = candidate
+            break
+        logger.warning(
+            "Bias in DDG-grounded answer (attempt %d/%d): label=%s confidence=%s",
+            attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("label"), bias_result.get("confidence"),
+        )
+        if attempt == MAX_BIAS_RETRIES:
+            answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
+            logger.error("Max bias retries exhausted for DDG answer. Returning fallback.")
+    return answer
 
 # Re-export symbols the API layer imports directly.
 __all__ = [
@@ -204,6 +310,7 @@ async def _handle_recommend(
     user_profile_text: str,
     seen_card_ids: Optional[list],
     qdrant_client,
+    chat_summary: Optional[str] = None,
     **_,
 ) -> Dict[str, Any]:
     if intent == "recommend_based_on_user_query":
@@ -232,7 +339,7 @@ async def _handle_recommend(
     ]
     logger.info("[6/6][%s] Found %d cards: titles='%s'", log_tag, len(recommendations), hits_titles_combined[:150])
 
-    rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries)
+    rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries, chat_summary)
     logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
 
     consistent = await check_message_card_consistency(rec_message, card_summaries)
@@ -278,205 +385,6 @@ _INTENT_HANDLERS = {
 }
 
 
-# async def handle_chat_request(payload: Dict[str, Any], qdrant_client=None) -> Dict[str, Any]:
-#     """
-
-#     """
-#     user_id    = payload["user_id"]
-#     user_query = payload["user_query"]
-#     card_id    = payload.get("card_id")
-#     if card_id is not None:
-#         card_id = str(card_id)
-
-#     logger.info("━━━ [handle_chat_request] START | user_id=%s | card_id=%s | query='%s'",
-#                 user_id, card_id, user_query[:60])
-
-#     # ── Hate / profanity gate ─────────────────────────────────────────────────
-#     logger.info("[1/6] Running hate/profanity detection...")
-#     hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
-#     logger.info("[1/6] Hate detection result: passed=%s | violation_type=%s | matched=%s",
-#                 hate_result["passed"], hate_result.get("violation_type"), hate_result.get("matched"))
-#     if not hate_result["passed"]:
-#         logger.warning("Hate/profanity DETECTED (type=%s): %s", hate_result["violation_type"], hate_result["message"])
-#         raise ChatBlockedError(
-#             status_code=400,
-#             detail={
-#                 "error":      "profanity_detected",
-#                 "status":     "PROFANE",
-#                 "reason":     hate_result["message"],
-#                 "censored":   user_query.replace(hate_result["matched"], "*" * len(hate_result["matched"])) if hate_result["matched"] else user_query,
-#                 "layer":      hate_result["violation_type"],
-#                 "categories": {hate_result["violation_type"]: True},
-#             },
-#         )
-
-#     # ── LLM profanity gate (3rd layer) ───────────────────────────────────────
-#     logger.info("[1b/6] Running LLM profanity check...")
-#     llm_profanity_result = await llm_profanity_check(user_query)
-#     logger.info("[1b/6] LLM profanity check: passed=%s | matched=%s",
-#                 llm_profanity_result["passed"], llm_profanity_result.get("matched"))
-#     if not llm_profanity_result["passed"]:
-#         matched = llm_profanity_result.get("matched", "")
-#         logger.warning("LLM profanity DETECTED: %s", llm_profanity_result["message"])
-#         raise ChatBlockedError(
-#             status_code=400,
-#             detail={
-#                 "error":      "profanity_detected",
-#                 "status":     "PROFANE",
-#                 "reason":     llm_profanity_result["message"],
-#                 "censored":   user_query.replace(matched, "*" * len(matched)) if matched else user_query,
-#                 "layer":      "llm_profanity",
-#                 "categories": {"llm_profanity": True},
-#             },
-#         )
-
-#     # ── Bias gate ─────────────────────────────────────────────────────────────
-#     # logger.info("[2/6] Running user query bias check...")
-#     # user_bias_result = check_content_bias(user_query, classifier)
-#     # logger.info("[2/6] Bias check result: passed=%s | reason=%s",
-#     #             user_bias_result.get("passed", True), user_bias_result.get("reason"))
-#     # if not user_bias_result.get("passed", True):
-#     #     logger.warning("User query BIAS DETECTED: %s", user_bias_result.get("reason", ""))
-#     #     raise ChatBlockedError(
-#     #         status_code=400,
-#     #         detail={
-#     #             "error":   "biased_query",
-#     #             "status":  "BIASED",
-#     #             "reason":  user_bias_result.get("reason", ""),
-#     #             "message": "특정 정당·후보·정책을 지지하거나 비방하는 답변하지 않습니다.",
-#     #         },
-#     #     )
-
-#     # ── Unpack session state ──────────────────────────────────────────────────
-#     chat_session_id               = payload.get("chat_session_id") or str(uuid.uuid4())
-#     chat_history                  = payload.get("chat_history") or []
-#     chat_summary                  = payload.get("chat_summary") or ""
-#     recent_msg_ids                  = payload.get("recent_msg_ids") or []
-    
-#     # ── Compress history ──────────────────────────────────────────────────────
-#     logger.info("[3/6] History compression: request_summary=%s | history_len=%d",
-#                 payload.get("request_summary"), len(chat_history))
-#     request_summary    = payload.get("request_summary")
-#     new_summary = ""
-#     if request_summary:
-#         new_summary = await compress_history(chat_history)
-#         logger.info("[3/6] History compressed. new_summary preview='%s'", new_summary[:100] if new_summary else "empty")
-
-#     # ── Fetch card context ────────────────────────────────────────────────────
-#     logger.info("[4/6] Fetching card context: card_id=%s", card_id)
-#     card_context  = ""
-#     card_title    = ""
-#     category_id   = None
-#     if card_id:
-#         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
-#         card_context = _build_card_context(card_payload)
-#         card_title   = card_payload.get("title", "")
-#         category_id  = card_payload.get("category_id")
-#         if not card_payload:
-#             logger.warning("[4/6] card_id '%s' not found in Qdrant", card_id)
-#         else:
-#             logger.info("[4/6] Card context built. title='%s' category_id=%s preview='%s'",
-#                         card_title, category_id, card_context[:120])
-#     else:
-#         logger.info("[4/6] No card_id provided, skipping card context fetch.")
-
-#     # ── Classify intent ───────────────────────────────────────────────────────
-#     # Last few full turns (both user and assistant, chronological) — gives the classifier
-#     # the assistant's preceding reply so it can tell when the current message is a
-#     # context-dependent follow-up ("그거 어디서 신청해?") rather than standalone small-talk.
-#     recent_turns = chat_history[-4:]
-#     logger.info("[5/6] Classifying intent: user_profile_text='%s' | seen_card_ids=%s | recent_turns=%s",
-#                 (payload.get("user_profile_text") or "")[:100],
-#                 payload.get("seen_card_ids"),
-#                 [f"{m.get('role')}:{(m.get('content') or '')[:60]}" for m in recent_turns])
-
-#     allow_recommend = _query_signals_recommendation(user_query)
-#     allow_recommend_reason = _query_signals_recommend_reason(user_query)
-#     if not allow_recommend:
-#         logger.info("[5/6] Keyword pre-filter: no recommendation keywords found → classifying without recommend paths")
-#     if not allow_recommend_reason:
-#         logger.info("[5/6] Keyword pre-filter: no recommend-reason keywords found → classifying without recommend_reason path")
-
-#     classification = await classify_user_intent(
-#         user_query=user_query,
-#         # chat_summary=payload["chat_summary"],
-#         user_profile_text=payload["user_profile_text"],
-#         seen_card_ids=payload["seen_card_ids"],
-#         chat_session_id=payload["chat_session_id"],
-#         # daily life
-#         recent_turns=recent_turns,
-#         # card inquiry
-#         card_context=card_context,
-#         allow_recommend=allow_recommend,
-#         allow_recommend_reason=allow_recommend_reason,
-#     )
-
-#     intent       = classification["intent"]
-#     reply        = classification["reply"]
-#     reason       = classification["reason"]
-#     total_tokens = classification["prompt_tokens"]
-
-#     daily_life_count: int = payload.get("daily_life_count", 0)
-#     if intent == "daily_life":
-#         if daily_life_count >= 3:
-#             logger.info("[5/6] daily_life_count=%d >= 3 — overriding to recommend", daily_life_count)
-#             intent = "recommend_based_on_user_profile"
-#             daily_life_count = 0
-#         else:
-#             daily_life_count += 1
-#     else:
-#         daily_life_count = 0
-
-#     logger.info("[5/6] Intent classified → '%s' | reason='%s' | reply preview='%s' | tokens=%s | daily_life_count=%d",
-#                 intent, reason, (reply or "")[:100], total_tokens, daily_life_count)
-
-
-#     # ── Route ─────────────────────────────────────────────────────────────────
-#     logger.info("[6/6] Routing to intent branch: '%s'", intent)
-
-#     handler = _INTENT_HANDLERS.get(intent)
-#     if handler is None:
-#         logger.warning("[6/6] Unrecognized intent='%s' — no branch matched.", intent)
-#         partial: Dict[str, Any] = {}
-#     else:
-#         partial = await handler(
-#             intent=intent,
-#             reply=reply,
-#             user_query=user_query,
-#             card_context=card_context,
-#             card_title=card_title,
-#             category_id=category_id,
-#             user_profile_text=payload.get("user_profile_text") or "",
-#             seen_card_ids=payload.get("seen_card_ids") or [],
-#             total_tokens=total_tokens,
-#             qdrant_client=qdrant_client,
-#             chat_history=chat_history,
-#         )
-
-#     result: Dict[str, Any] = {
-#         "chat_session_id":  chat_session_id,
-#         "card_id":          card_id,
-#         "routing":          intent,
-#         "intent_reason":    reason,
-#         "answer":           None,
-#         "message":          None,
-#         "recommendations":  None,
-#         "new_summary":      new_summary,
-#         "recent_msg_ids":   recent_msg_ids,
-#         "prompt_tokens":    total_tokens,
-#         "daily_life_count": daily_life_count,
-#         **partial,
-#     }
-
-#     # ── Append turn to history ────────────────────────────────────────────────
-#     chat_history.append({"role": "user",      "content": user_query})
-#     chat_history.append({"role": "assistant", "content": result.get("answer") or ""})
-#     result["chat_history"] = chat_history
-
-#     logger.info("━━━ [handle_chat_request] DONE | routing=%s | tokens=%s | history_len=%d",
-#                 result.get("routing"), result.get("prompt_tokens"), len(chat_history))
-#     return result
-
 
 async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None):
     """
@@ -501,8 +409,15 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         return f"data: {_json.dumps(obj, ensure_ascii=False)}\n\n"
 
     # ── Hate / profanity gate ─────────────────────────────────────────────────
+    # Both checks read only user_query and don't depend on each other's result,
+    # so they're run concurrently — but the precedence for which error gets
+    # raised when both fail stays the same as the old sequential order
+    # (hate_result checked first, then llm_profanity_result).
     logger.info("[stream][2] running hate/profanity gate")
-    hate_result = run_hate_detection(user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client)
+    hate_result, llm_profanity_result = await asyncio.gather(
+        asyncio.to_thread(run_hate_detection, user_query, qdrant_client=qdrant_client, openai_client=_sync_openai_client),
+        llm_profanity_check(user_query),
+    )
     if not hate_result["passed"]:
         logger.warning("[stream][2] hate detection blocked: layer=%s matched='%s'", hate_result["violation_type"], hate_result.get("matched"))
         raise ChatBlockedError(
@@ -517,7 +432,6 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             },
         )
 
-    llm_profanity_result = await llm_profanity_check(user_query)
     if not llm_profanity_result["passed"]:
         matched = llm_profanity_result.get("matched", "")
         logger.warning("[stream][2] llm profanity check blocked: matched='%s'", matched)
@@ -536,50 +450,88 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
 
     chat_session_id = payload.get("chat_session_id") or str(uuid.uuid4())
     chat_history    = payload.get("chat_history") or []
+    chat_summary    = payload.get("chat_summary") or ""
     recent_msg_ids  = payload.get("recent_msg_ids") or []
 
-    # ── Compress history ──────────────────────────────────────────────────────
-    new_summary = ""
-    if payload.get("request_summary"):
-        logger.info("[stream][3] compressing chat history (%d messages)", len(chat_history))
-        new_summary = await compress_history(chat_history)
-        logger.info("[stream][3] history compressed")
-
     # ── Fetch card context ────────────────────────────────────────────────────
-    card_context = ""
+    # card_data (full MySQL row, forwarded by Django) is the source of truth for
+    # content — Qdrant's policity_cards collection only embeds `intro`, so it's
+    # used for recommendation/search, never for full-content lookups by card_id.
+    # Done before classify_user_intent (which needs full_card_context as input),
+    # but moved ahead of compress_history too so that call can run concurrently
+    # with classification below instead of blocking it.
+    card_data    = payload.get("card_data")
+    logger.info("===CARD_DATA=======%s", card_data)
+    # light_card_context = ""  # cheap slice: eligibility/missing-info checks
+    eligibility_card_context = ""  # cheap slice: eligibility/missing-info checks
+    full_card_context   = ""  # full slice: main answer generation
     card_title   = ""
     category_id  = None
-    if card_id:
-        logger.info("[stream][4] fetching card context for card_id=%s", card_id)
+    if card_data:
+        card_title   = card_data.get("title", "")
+        category_id  = card_data.get("category_id")
+        eligibility_card_context = build_eligibility_card_context(card_data)
+        full_card_context  = build_full_card_context(card_data)
+        logger.info("[stream][4] card_data provided by Django, title='%s' category_id=%s", card_title, category_id)
+    elif card_id:
+        logger.info("[stream][4] no card_data — falling back to Qdrant intro-only fetch for card_id=%s", card_id)
         card_payload = fetch_card_by_id(card_id, qdrant_client=qdrant_client)
-        card_context = _build_card_context(card_payload)
+        light_card_context = full_card_context = _build_card_context(card_payload)
         card_title   = card_payload.get("title", "")
         category_id  = card_payload.get("category_id")
         logger.info("[stream][4] card fetched title='%s' category_id=%s", card_title, category_id)
     else:
         logger.info("[stream][4] no card_id — skipping card fetch")
 
-    # ── Classify intent ───────────────────────────────────────────────────────
+    # ── Compress history + classify intent ───────────────────────────────────
+    # compress_history only reads chat_history and classify_user_intent reads
+    # user_query/card_context/etc — neither depends on the other's result, so
+    # they're run concurrently. card_context retains its old meaning (truthy
+    # gate: "do we have a card at all?").
     recent_turns = chat_history[-4:]
-    allow_recommend        = _query_signals_recommendation(user_query)
+    allow_recommend        = _query_signals_recommendation(user_query) or _prior_turn_was_clarifying_question(chat_history)
     allow_recommend_reason = _query_signals_recommend_reason(user_query)
 
+    async def _maybe_compress_history():
+        if not payload.get("request_summary"):
+            return ""
+        logger.info("[stream][3] compressing chat history (%d messages)", len(chat_history))
+        summary = await compress_history(chat_history)
+        logger.info("[stream][3] history compressed")
+        return summary
+
     logger.info("[stream][5] classifying intent allow_recommend=%s allow_recommend_reason=%s", allow_recommend, allow_recommend_reason)
-    classification = await classify_user_intent(
-        user_query=user_query,
-        user_profile_text=payload["user_profile_text"],
-        seen_card_ids=payload["seen_card_ids"],
-        chat_session_id=payload["chat_session_id"],
-        recent_turns=recent_turns,
-        card_context=card_context,
-        allow_recommend=allow_recommend,
-        allow_recommend_reason=allow_recommend_reason,
+    new_summary, classification = await asyncio.gather(
+        _maybe_compress_history(),
+        classify_user_intent(
+            user_query=user_query,
+            user_profile_text=payload["user_profile_text"],
+            seen_card_ids=payload["seen_card_ids"],
+            chat_session_id=payload["chat_session_id"],
+            recent_turns=recent_turns,
+            card_context=full_card_context,
+            allow_recommend=allow_recommend,
+            allow_recommend_reason=allow_recommend_reason,
+        ),
     )
 
     intent       = classification["intent"]
     reply        = classification["reply"]
     reason       = classification["reason"]
     total_tokens = classification["prompt_tokens"]
+
+    # User explicitly asked for cards (e.g. "카드 추천", "다른 카드") — force the
+    # recommend intent regardless of what the classifier returned. The classifier
+    # sometimes labels these as card_inquiry even while saying in its own reasoning
+    # that the user wants a recommendation, which would otherwise route this into
+    # the policity_docs/DDG cascade below and answer with literal credit-card web
+    # results instead of running the actual card recommendation.
+    if not full_card_context and _query_explicitly_requests_cards(user_query):
+        logger.info(
+            "[stream][5] explicit card-recommendation request — overriding intent='%s' to recommend",
+            intent,
+        )
+        intent = "recommend_based_on_user_profile"
 
     # After 3 consecutive daily_life turns, force a recommendation.
     daily_life_count: int = payload.get("daily_life_count", 0)
@@ -593,12 +545,84 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     else:
         daily_life_count = 0
 
-    logger.info("[stream][5] intent='%s' reason='%s' tokens=%d daily_life_count=%d", intent, reason, total_tokens, daily_life_count)
+    # If we already asked a clarifying question last turn and the classifier still wants
+    # to ask another one (no specific card in context), the user's reply is almost certainly
+    # answering the previous question — don't ask again, recommend instead.
+    #
+    # Otherwise (first time hitting this turn), try to actually answer the card-less
+    # query before giving up to a clarifying question: policity_docs first, then a
+    # DuckDuckGo fallback. This is resolved here (before the meta event) so "routing"
+    # below can reflect which source answered the query, and so clarifying_question_count
+    # only increments on turns that genuinely fall through to tier 3 (asking again) —
+    # not on turns that got answered from docs or the web.
+    clarifying_question_count: int = payload.get("clarifying_question_count", 0)
+    card_inquiry_routing: Optional[str] = None
+    policy_doc_context = ""
+    web_search_results: list = []
+
+    if intent == "card_inquiry" and not full_card_context:
+        if clarifying_question_count >= 1:
+            logger.info(
+                "[stream][5] clarifying_question_count=%d >= 1 — overriding to recommend instead of re-asking",
+                clarifying_question_count,
+            )
+            intent = "recommend_based_on_user_profile"
+            clarifying_question_count = 0
+        else:
+            logger.info("[stream][5] no card_data — searching policity_docs for query='%s'", user_query[:100])
+            policy_doc_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
+            if policy_doc_context:
+                card_inquiry_routing = "policity_docs"
+                clarifying_question_count = 0
+            else:
+                logger.info("[stream][5] policity_docs empty — falling back to DuckDuckGo")
+                web_search_results = await duckduckgo_search(user_query)
+                if web_search_results:
+                    card_inquiry_routing = "web_search"
+                    clarifying_question_count = 0
+                else:
+                    card_inquiry_routing = "clarifying_question"
+                    clarifying_question_count += 1
+    else:
+        clarifying_question_count = 0
+
+    # For recommend intents with no card_data: check policity_docs before trusting the
+    # raw Qdrant card-similarity match. new_chat_card_recommendations has no relevance
+    # threshold, so it always returns top_k cards even when none are actually about
+    # what the user asked (e.g. "서울시 청년 정책" pulling 전남/충남 cards). If
+    # policity_docs has nothing relevant either, fall back to DuckDuckGo instead of
+    # presenting weak card matches as if they were a real recommendation.
+    #
+    # Exception: if the user explicitly asked for cards ("카드 추천", "다른 카드"), skip
+    # this gate entirely — they want card recommendations specifically, not to be
+    # informed about a topic, so policity_docs/DDG relevance is the wrong question to
+    # ask here. Always run the actual recommendation in that case.
+    recommend_web_fallback = False
+    if intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query") and not full_card_context:
+        if _query_explicitly_requests_cards(user_query):
+            logger.info("[stream][5] explicit card-recommendation request — skipping policity_docs/DDG gate")
+        else:
+            logger.info("[stream][5] no card_data — checking policity_docs before recommending cards")
+            recommend_doc_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
+            if recommend_doc_context:
+                logger.info("[stream][5] policity_docs found relevant data — proceeding with card recommendation")
+            else:
+                logger.info("[stream][5] policity_docs empty for recommend query — falling back to DuckDuckGo")
+                web_search_results = await duckduckgo_search(user_query)
+                if web_search_results:
+                    recommend_web_fallback = True
+
+    logger.info(
+        "[stream][5] intent='%s' reason='%s' tokens=%d daily_life_count=%d clarifying_question_count=%d "
+        "card_inquiry_routing=%s recommend_web_fallback=%s",
+        intent, reason, total_tokens, daily_life_count, clarifying_question_count,
+        card_inquiry_routing, recommend_web_fallback,
+    )
 
     # ── Send metadata before text starts ─────────────────────────────────────
     yield _sse({
         "type":            "meta",
-        "routing":         intent,
+        "routing":         card_inquiry_routing or ("web_search" if recommend_web_fallback else intent),
         "intent_reason":   reason,
         "chat_session_id": chat_session_id,
         "card_id":         card_id,
@@ -607,62 +631,99 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     # ── Stream or resolve answer ──────────────────────────────────────────────
     logger.info("[stream][6] handling intent='%s'", intent)
     if intent == "card_inquiry":
-        if not card_context:
-            logger.info("[stream][6] card_inquiry — no card context, generating clarifying question")
-            answer = await generate_clarifying_question(
-                user_query=user_query,
-                user_profile_text=payload.get("user_profile_text") or "",
-                chat_history=chat_history,
-            )
-            yield _sse({"type": "chunk", "text": answer})
-        else:
-            user_profile_text = payload.get("user_profile_text") or ""
-            is_personal_query = _query_signals_eligibility_check(user_query)
-            missing_info_answer = None
-            if is_personal_query:
-                logger.info("[stream][6] eligibility-style question detected — checking known info...")
-                eligibility = await check_eligibility_info(
-                    user_query=user_query,
-                    card_context=card_context,
-                    user_profile_text=user_profile_text,
-                    chat_history=chat_history,
-                )
-                logger.info("[stream][6] eligibility check: status=%s missing_fields=%s",
-                            eligibility["status"], eligibility.get("missing_fields"))
-                if eligibility["status"] == "missing_info":
-                    missing_info_answer = await generate_missing_info_question(
-                        card_context=card_context,
-                        missing_fields=eligibility.get("missing_fields", []),
-                        user_query=user_query,
-                        chat_history=chat_history,
-                    )
-
-            if missing_info_answer is not None:
-                logger.info("[stream][6] card_inquiry — missing personal info, asking clarifying question")
-                answer = missing_info_answer
-                yield _sse({"type": "chunk", "text": answer})
-            else:
-                logger.info("[stream][6] card_inquiry — searching policy docs for extra context")
-                extra_context = await search_policy_docs(
-                    user_query,
-                    card_title=card_title,
-                    category_id=category_id,
-                    qdrant_client=qdrant_client,
-                )
-                logger.info("[stream][6] streaming answer chunks | is_personal_query=%s", is_personal_query)
+        if not full_card_context:
+            if card_inquiry_routing == "policity_docs":
+                logger.info("[stream][6] card_inquiry — answering from policity_docs (no card selected)")
                 answer_chunks: list[str] = []
                 async for chunk in generate_answer_tool_stream(
                     user_query=user_query,
-                    context=card_context,
-                    extra_context=extra_context or None,
+                    context="",
+                    extra_context=policy_doc_context,
                     chat_history=chat_history,
-                    user_profile_text=user_profile_text,
-                    is_personal_query=is_personal_query,
+                    user_profile_text=payload.get("user_profile_text") or "",
+                    is_personal_query=False,
                 ):
                     answer_chunks.append(chunk)
                     yield _sse({"type": "chunk", "text": chunk})
                 answer = "".join(answer_chunks)
-                logger.info("[stream][6] card_inquiry answer complete len=%d", len(answer))
+                logger.info("[stream][6] policity_docs answer complete len=%d", len(answer))
+
+            elif card_inquiry_routing == "web_search":
+                logger.info("[stream][6] card_inquiry — answering from DuckDuckGo search (no policity_docs match)")
+                disclaimer = "해당 메시지나 질문에 대한 내부 데이터가 없습니다."
+                web_answer = await _generate_checked_web_search_answer(
+                    user_query=user_query,
+                    search_results=web_search_results,
+                    user_profile_text=payload.get("user_profile_text") or "",
+                    chat_history=chat_history,
+                )
+                yield _sse({"type": "chunk", "text": disclaimer + "\n\n"})
+                yield _sse({"type": "web_search", "sources": web_search_results})
+                yield _sse({"type": "chunk", "text": web_answer})
+                answer = disclaimer + "\n\n" + web_answer
+                logger.info("[stream][6] web_search answer complete len=%d", len(answer))
+
+            else:
+                logger.info("[stream][6] card_inquiry — no card/doc/web match, generating clarifying question")
+                answer = await generate_clarifying_question(
+                    user_query=user_query,
+                    user_profile_text=payload.get("user_profile_text") or "",
+                    chat_history=chat_history,
+                )
+                yield _sse({"type": "chunk", "text": answer})
+        else: #card_context.type == 'policy' || 'news'
+            if card_data.get('type') == 'policy':
+                user_profile_text = payload.get("user_profile_text") or ""
+                is_personal_query = (
+                    _query_signals_eligibility_check(user_query)
+                    or _prior_turn_was_eligibility_question(chat_history)
+                )
+                missing_info_answer = None
+                if is_personal_query:
+                    logger.info("[stream][6] eligibility-style question detected — checking known info...")
+                    eligibility = await check_eligibility_info(
+                        user_query=user_query,
+                        card_context=eligibility_card_context,
+                        user_profile_text=user_profile_text,
+                        chat_history=chat_history,
+                    )
+                    logger.info("[stream][6] eligibility check: status=%s missing_fields=%s",
+                                eligibility["status"], eligibility.get("missing_fields"))
+                    if eligibility["status"] == "missing_info":
+                        missing_info_answer = await generate_missing_info_question(
+                            card_context=full_card_context,
+                            missing_fields=eligibility.get("missing_fields", []),
+                            user_query=eligibility_card_context,
+                            chat_history=chat_history,
+                        )
+
+                if missing_info_answer is not None:
+                    logger.info("[stream][6] card_inquiry — missing personal info, asking clarifying question")
+                    answer = missing_info_answer
+                    yield _sse({"type": "chunk", "text": answer})
+                else:
+                    # maybe? search policity_docs by card_id metadata 
+                    logger.info("[stream][6] card_inquiry — searching policy docs for extra context")
+                    extra_context = await search_policy_docs(
+                        user_query,
+                        card_title=card_title,
+                        category_id=category_id,
+                        qdrant_client=qdrant_client,
+                    )
+                    logger.info("[stream][6] streaming answer chunks | is_personal_query=%s", is_personal_query)
+                    answer_chunks: list[str] = []
+                    async for chunk in generate_answer_tool_stream(
+                        user_query=user_query,
+                        context=full_card_context,
+                        extra_context=extra_context or None,
+                        chat_history=chat_history,
+                        user_profile_text=user_profile_text,
+                        is_personal_query=is_personal_query,
+                    ):
+                        answer_chunks.append(chunk)
+                        yield _sse({"type": "chunk", "text": chunk})
+                    answer = "".join(answer_chunks)
+                    logger.info("[stream][6] card_inquiry answer complete len=%d", len(answer))
 
     elif intent == "daily_life":
         logger.info("[stream][6] daily_life — returning classify reply directly")
@@ -670,23 +731,42 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         yield _sse({"type": "chunk", "text": answer})
 
     elif intent in ("recommend_based_on_user_profile", "recommend_based_on_user_query"):
-        logger.info("[stream][6] recommend intent='%s'", intent)
-        partial = await _handle_recommend(
-            intent=intent,
-            reply=reply,
-            user_profile_text=payload.get("user_profile_text") or "",
-            seen_card_ids=payload.get("seen_card_ids") or [],
-            qdrant_client=qdrant_client,
-        )
-        yield _sse({"type": "recommend", **partial})
-        answer = partial.get("message", "")
-        logger.info("[stream][6] recommend done hits=%d", len(partial.get("cards", [])))
+        if recommend_web_fallback:
+            logger.info("[stream][6] recommend — no policity_docs match, answering from DuckDuckGo search")
+            disclaimer = "해당 메시지나 질문에 대한 내부 데이터가 없습니다."
+            web_answer = await _generate_checked_web_search_answer(
+                user_query=user_query,
+                search_results=web_search_results,
+                user_profile_text=payload.get("user_profile_text") or "",
+                chat_history=chat_history,
+            )
+            yield _sse({"type": "chunk", "text": disclaimer + "\n\n"})
+            yield _sse({"type": "web_search", "sources": web_search_results})
+            yield _sse({"type": "chunk", "text": web_answer})
+            answer = disclaimer + "\n\n" + web_answer
+            logger.info("[stream][6] recommend web_search answer complete len=%d", len(answer))
+        else:
+            logger.info("[stream][6] recommend intent='%s'", intent)
+            partial = await _handle_recommend(
+                intent=intent,
+                reply=reply,
+                user_profile_text=payload.get("user_profile_text") or "",
+                seen_card_ids=payload.get("seen_card_ids") or [],
+                qdrant_client=qdrant_client,
+                chat_summary=chat_summary,
+            )
+            yield _sse({"type": "recommend", **partial})
+            answer = partial.get("message", "")
+            logger.info("[stream][6] recommend done hits=%d", len(partial.get("recommendations", [])))
 
     elif intent == "recommend_reason":
         logger.info("[stream][6] recommend_reason — generating reason")
+        recommend_reason_context = (
+            build_recommend_reason_context(card_data) if card_data else card_context
+        )
         generation = await generate_recommend_reason(
             user_profile_text=payload.get("user_profile_text") or "",
-            card_context=card_context,
+            card_context=recommend_reason_context,
         )
         total_tokens += generation["prompt_tokens"]
         answer = generation["answer"]
@@ -703,15 +783,19 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
     chat_history.append({"role": "user",      "content": user_query})
     chat_history.append({"role": "assistant", "content": answer})
 
-    logger.info("[stream][7] done total_tokens=%d daily_life_count=%d", total_tokens, daily_life_count)
+    logger.info(
+        "[stream][7] done total_tokens=%d daily_life_count=%d clarifying_question_count=%d",
+        total_tokens, daily_life_count, clarifying_question_count,
+    )
     yield _sse({
-        "type":             "done",
-        "new_summary":      new_summary,
-        "recent_msg_ids":   recent_msg_ids,
-        "prompt_tokens":    total_tokens,
-        "foul_count":       payload.get("foul_count", 0),
-        "daily_life_count": daily_life_count,
-        "chat_history":     chat_history,
+        "type":                       "done",
+        "new_summary":                new_summary,
+        "recent_msg_ids":             recent_msg_ids,
+        "prompt_tokens":              total_tokens,
+        "foul_count":                 payload.get("foul_count", 0),
+        "daily_life_count":           daily_life_count,
+        "clarifying_question_count":  clarifying_question_count,
+        "chat_history":               chat_history,
     })
 
 

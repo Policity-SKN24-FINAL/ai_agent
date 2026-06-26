@@ -281,6 +281,101 @@ async def check_message_card_consistency(
         return True
 
 
+def _build_web_search_messages(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> List[Dict]:
+    sources_block = "\n\n".join(
+        f"[{i+1}] {r['title']}\n{r['snippet']}\n(source: {r['url']})"
+        for i, r in enumerate(search_results)
+    ) or "(없음)"
+
+    transcript = "\n".join(
+        f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+        for m in (chat_history or [])
+        if isinstance(m, dict)
+    ) or "(없음)"
+
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a Korean political information assistant. "
+                "The user's question could not be answered from internal policy data, "
+                "so you are given web search results instead. "
+                "Answer ONLY using the facts in the search results below — do NOT add "
+                "general knowledge or speculation beyond what they state. "
+                "Be factual, balanced, and concise (under 800 characters). Respond in Korean. "
+                "Do NOT repeat the source URLs in your answer text — they are shown separately."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Conversation history:\n{transcript}\n\n"
+                f"User interests: {user_profile_text or '(없음)'}\n\n"
+                f"User query: {user_query}\n\n"
+                f"Search results:\n{sources_block}"
+            ),
+        },
+    ]
+
+
+async def generate_web_search_answer(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> Dict:
+    """Non-streaming variant of generate_web_search_answer_stream — used so the
+    candidate answer can be run through check_ai_bias before anything is sent
+    to the user (DuckDuckGo content is uncurated, unlike policity_docs/cards,
+    so this is the one generation path in the file that needs that gate)."""
+    messages = _build_web_search_messages(
+        user_query, search_results, user_profile_text, chat_history,
+    )
+    response = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=500,
+    )
+    return {
+        "answer":        response.choices[0].message.content.strip(),
+        "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
+    }
+
+
+async def generate_web_search_answer_stream(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+):
+    """Async generator yielding text chunks for a card-less query answered from
+    DuckDuckGo results (used only when policity_docs had nothing relevant).
+    Grounds the answer strictly in the provided snippets — this is uncurated
+    web content, not vetted policity_docs, so it must not blend in general
+    model knowledge the way the card/doc-based answer prompt does.
+    """
+    messages = _build_web_search_messages(
+        user_query, search_results, user_profile_text, chat_history,
+    )
+    stream = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=500,
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
+
+
 async def generate_clarifying_question(
     user_query: str,
     user_profile_text: str,
@@ -597,6 +692,9 @@ async def classify_user_intent(
 
     ### CONTEXT CONTINUITY RULE (apply before everything else)
     Before classifying the Current User Message on its own, check whether it is a short, context-dependent follow-up to the immediately preceding ASSISTANT message in Recent Conversation — e.g. it uses pronouns or bare references ("그거", "거기", "그럼 나는?", "거기 어디서 해?", "언제까지야?") and has no policy/topic keywords of its own. If so, DO NOT judge it in isolation: inherit the topic of that prior exchange. A short follow-up to a policy-adjacent exchange is itself policy-adjacent, even if it contains no policy keywords by itself.
+
+    ### ELIGIBILITY FOLLOW-UP RULE (apply before Path A/B/C)
+    If the immediately preceding ASSISTANT message asked the user to confirm or provide a personal fact needed to judge eligibility for the Card Context (e.g. it asked about income/저소득층 여부, 거주 지역, 나이, 재학 여부, household type, etc.), and the Current User Message answers or states that fact — even as a plain statement with no question mark, e.g. "나 저소득층인데", "부산 살아요", "23살이에요" — this is NEVER "daily_life". It must be classified as "card_inquiry" with reply: "" so the eligibility-checking pipeline (which actually verifies the stated fact against the card's criteria) handles it, instead of being answered here as free conversation.
 {paths_ab}
 
     ### Path C — "Conversational Reply"
