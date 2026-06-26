@@ -6,9 +6,12 @@ services:
     restart: always
     env_file: .env
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     volumes:
-      # LangGraph SQLite checkpoint 영속
+      # (requirements.txt 변경 시에만 --build 필요)
+      - .:/app    # 소스 bind-mount: 호스트 코드 수정 → restart 만으로 반영(재빌드 불필요)
+      # LangGraph SQLite checkpoint 영속 (위 bind-mount 위에 덮어써 /app/checkpoints 는 named volume 유지)
+      
       - checkpoint_volume:/app/checkpoints
       # Qdrant 로컬 스토리지를 컨테이너에 마운트
       # (이미 데이터가 있는 qdrant_storage/ 디렉터리를 재사용)
