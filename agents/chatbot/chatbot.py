@@ -25,6 +25,7 @@ from .llm import (
     generate_missing_info_question,
     generate_recommend_message,
     generate_recommend_reason,
+    judge_source_relevance,
     llm_signals_recommendation,
     generate_web_search_answer,
 )
@@ -163,8 +164,11 @@ async def _generate_checked_web_search_answer(
     credit-card results) it fails with "정치적 내용이 없음" every time, exhausting
     retries on content that was never actually biased.
     """
-    answer = None
-    for attempt in range(MAX_BIAS_RETRIES + 1):
+    # Same concurrent-candidates pattern as _handle_card_inquiry's bias loop: generate
+    # all candidates and run their bias checks concurrently rather than retrying
+    # sequentially, so the worst case costs one round-trip instead of up to
+    # MAX_BIAS_RETRIES + 1 in series.
+    async def _generate_and_check(attempt_no: int):
         generation = await generate_web_search_answer(
             user_query=user_query,
             search_results=search_results,
@@ -172,22 +176,24 @@ async def _generate_checked_web_search_answer(
             chat_history=chat_history,
         )
         candidate = generation["answer"]
-        bias_result = check_content_bias(candidate, classifier)
+        bias_result = await asyncio.to_thread(check_content_bias, candidate, classifier)
+        return candidate, bias_result
+
+    attempts = await asyncio.gather(*[_generate_and_check(i) for i in range(MAX_BIAS_RETRIES + 1)])
+
+    answer = None
+    for attempt_no, (candidate, bias_result) in enumerate(attempts):
         logger.info(
-            "[web_search] content bias check (attempt %d/%d): passed=%s label=%s confidence=%s",
-            attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("passed"),
+            "[web_search] content bias check (candidate %d/%d): passed=%s label=%s confidence=%s",
+            attempt_no + 1, len(attempts), bias_result.get("passed"),
             bias_result.get("label"), bias_result.get("confidence"),
         )
         if bias_result.get("passed", True):
             answer = candidate
             break
-        logger.warning(
-            "Bias in DDG-grounded answer (attempt %d/%d): label=%s confidence=%s",
-            attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("label"), bias_result.get("confidence"),
-        )
-        if attempt == MAX_BIAS_RETRIES:
-            answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
-            logger.error("Max bias retries exhausted for DDG answer. Returning fallback.")
+    if answer is None:
+        answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
+        logger.error("All %d concurrent DDG-answer candidates were biased. Returning fallback.", len(attempts))
     return answer
 
 # Re-export symbols the API layer imports directly.
@@ -271,9 +277,14 @@ async def _handle_card_inquiry(
         qdrant_client=qdrant_client,
     )
     logger.info("[6/6][card_inquiry] extra_context found: %s chars", len(extra_context) if extra_context else 0)
-    answer = None
-    for attempt in range(MAX_BIAS_RETRIES + 1):
-        logger.info("[6/6][card_inquiry] Generating answer (attempt %d/%d)...", attempt + 1, MAX_BIAS_RETRIES + 1)
+
+    # Generate (MAX_BIAS_RETRIES + 1) candidate answers concurrently and bias-check
+    # them concurrently too, instead of the old sequential generate->check->retry
+    # chain. Trades extra LLM calls (cost) for lower latency: the worst case used to
+    # be N sequential round-trips, now it's one round-trip regardless of how many
+    # candidates fail the check.
+    async def _generate_and_check(attempt_no: int):
+        logger.info("[6/6][card_inquiry] Generating answer candidate %d/%d...", attempt_no + 1, MAX_BIAS_RETRIES + 1)
         generation = await generate_answer_tool(
             user_query=user_query,
             context=card_context,
@@ -282,20 +293,26 @@ async def _handle_card_inquiry(
             user_profile_text=user_profile_text,
             is_personal_query=is_personal_query,
         )
-        total_tokens += generation["prompt_tokens"]
         candidate = generation["answer"]
-        logger.info("[6/6][card_inquiry] Answer candidate preview='%s'", (candidate or "")[:150])
-        bias_result = check_ai_bias(candidate, _sync_openai_client)
-        logger.info("[6/6][card_inquiry] AI bias check: is_biased=%s | reason=%s",
-                    bias_result.get("is_biased"), bias_result.get("reason"))
+        bias_result = await asyncio.to_thread(check_ai_bias, candidate, _sync_openai_client)
+        return generation, candidate, bias_result
+
+    attempts = await asyncio.gather(*[_generate_and_check(i) for i in range(MAX_BIAS_RETRIES + 1)])
+
+    answer = None
+    for attempt_no, (generation, candidate, bias_result) in enumerate(attempts):
+        total_tokens += generation["prompt_tokens"]
+        logger.info(
+            "[6/6][card_inquiry] candidate %d/%d is_biased=%s | reason=%s | preview='%s'",
+            attempt_no + 1, len(attempts), bias_result.get("is_biased"),
+            bias_result.get("reason"), (candidate or "")[:150],
+        )
         if not bias_result.get("is_biased", False):
             answer = candidate
             break
-        logger.warning("Bias in LLM output (attempt %d/%d): %s",
-                       attempt + 1, MAX_BIAS_RETRIES + 1, bias_result.get("reason", ""))
-        if attempt == MAX_BIAS_RETRIES:
-            answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
-            logger.error("Max bias retries exhausted. Returning fallback.")
+    if answer is None:
+        answer = "죄송합니다. 현재 해당 질문에 대한 답변을 제공하기 어렵습니다. 다른 방법으로 문의해 주세요."
+        logger.error("All %d concurrent candidates were biased. Returning fallback.", len(attempts))
 
     return {
         "routing":       "card_inquiry",
@@ -343,12 +360,30 @@ async def _handle_recommend(
     rec_message = await generate_recommend_message(user_profile_text, hits_titles_combined, card_summaries, chat_summary)
     logger.info("[6/6][%s] rec_message preview='%s'", log_tag, (rec_message or "")[:100])
 
+    # Critique-and-revise: the consistency check used to only log a warning on
+    # mismatch and ship the inconsistent message anyway. Now the critic's verdict
+    # actually feeds back into one regeneration attempt before the message goes out.
+    # This adds a real extra round-trip, but only on the (uncommon) mismatch path.
     consistent = await check_message_card_consistency(rec_message, card_summaries)
     if not consistent:
         logger.warning(
-            "[6/6][%s] MISMATCH — message does not match cards | message='%s' | cards='%s'",
+            "[6/6][%s] MISMATCH — critiquing and regenerating | message='%s' | cards='%s'",
             log_tag, rec_message, hits_titles_combined,
         )
+        revision_note = (
+            f"이전 시도: '{rec_message}' — 이 문장은 추천된 카드 내용과 맞지 않는다는 평가를 받았습니다. "
+            "카드 내용에 실제로 부합하는 문장으로 다시 작성하세요."
+        )
+        revised_message = await generate_recommend_message(
+            user_profile_text, hits_titles_combined, card_summaries, chat_summary,
+            revision_note=revision_note,
+        )
+        revised_consistent = await check_message_card_consistency(revised_message, card_summaries)
+        logger.info(
+            "[6/6][%s] revision consistent=%s | revised='%s'",
+            log_tag, revised_consistent, (revised_message or "")[:100],
+        )
+        rec_message = revised_message
 
     return {
         "routing":         "recommend",
@@ -576,20 +611,30 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
             intent = "recommend_based_on_user_profile"
             clarifying_question_count = 0
         else:
-            logger.info("[stream][5] no card_data — searching policity_docs for query='%s'", user_query[:100])
-            policy_doc_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
-            if policy_doc_context:
+            # Fetch policity_docs and DuckDuckGo concurrently (they don't depend on
+            # each other) instead of only trying DDG after docs come back empty, then
+            # have a judge call pick whichever source actually answers the question —
+            # a non-empty docs result isn't necessarily a relevant one.
+            logger.info("[stream][5] no card_data — searching policity_docs + DuckDuckGo concurrently for query='%s'", user_query[:100])
+            policy_doc_context, web_search_results = await asyncio.gather(
+                search_policy_docs(user_query, qdrant_client=qdrant_client),
+                duckduckgo_search(user_query),
+            )
+            source = await judge_source_relevance(user_query, policy_doc_context, web_search_results)
+            logger.info("[stream][5] source relevance judge picked '%s'", source)
+            if source == "docs":
                 card_inquiry_routing = "policity_docs"
+                web_search_results = []
+                clarifying_question_count = 0
+            elif source == "web":
+                card_inquiry_routing = "web_search"
+                policy_doc_context = ""
                 clarifying_question_count = 0
             else:
-                logger.info("[stream][5] policity_docs empty — falling back to DuckDuckGo")
-                web_search_results = await duckduckgo_search(user_query)
-                if web_search_results:
-                    card_inquiry_routing = "web_search"
-                    clarifying_question_count = 0
-                else:
-                    card_inquiry_routing = "clarifying_question"
-                    clarifying_question_count += 1
+                card_inquiry_routing = "clarifying_question"
+                policy_doc_context = ""
+                web_search_results = []
+                clarifying_question_count += 1
     else:
         clarifying_question_count = 0
 
@@ -618,15 +663,22 @@ async def handle_chat_request_stream(payload: Dict[str, Any], qdrant_client=None
         if _query_explicitly_requests_cards(user_query):
             logger.info("[stream][5] explicit card-recommendation request — skipping policity_docs/DDG gate")
         else:
-            logger.info("[stream][5] no card_data — checking policity_docs before recommending cards")
-            recommend_doc_context = await search_policy_docs(user_query, qdrant_client=qdrant_client)
-            if recommend_doc_context:
-                logger.info("[stream][5] policity_docs found relevant data — proceeding with card recommendation")
+            # Same concurrent-fetch-then-judge pattern as the card_inquiry cascade
+            # above: run policity_docs and DuckDuckGo at the same time instead of
+            # only checking DDG once docs come back empty.
+            logger.info("[stream][5] no card_data — checking policity_docs + DuckDuckGo concurrently before recommending cards")
+            recommend_doc_context, web_search_results = await asyncio.gather(
+                search_policy_docs(user_query, qdrant_client=qdrant_client),
+                duckduckgo_search(user_query),
+            )
+            source = await judge_source_relevance(user_query, recommend_doc_context, web_search_results)
+            logger.info("[stream][5] source relevance judge picked '%s'", source)
+            if source == "docs":
+                logger.info("[stream][5] judge picked policity_docs — proceeding with card recommendation")
+            elif source == "web":
+                recommend_web_fallback = True
             else:
-                logger.info("[stream][5] policity_docs empty for recommend query — falling back to DuckDuckGo")
-                web_search_results = await duckduckgo_search(user_query)
-                if web_search_results:
-                    recommend_web_fallback = True
+                web_search_results = []
 
     logger.info(
         "[stream][5] intent='%s' reason='%s' tokens=%d daily_life_count=%d clarifying_question_count=%d "
