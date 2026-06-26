@@ -185,8 +185,14 @@ async def generate_recommend_message(
     card_titles: str,
     card_summaries: Optional[List[Dict]] = None,
     chat_summary: Optional[str] = None,
+    revision_note: Optional[str] = None,
 ) -> str:
-    """Generate a short, friendly intro message for card recommendations."""
+    """Generate a short, friendly intro message for card recommendations.
+
+    revision_note: if provided (set when a prior attempt failed the consistency
+    critic), it's appended to the prompt so this call acts as the "revise" half
+    of a critique-and-revise pass rather than a blind retry.
+    """
     if card_summaries:
         card_block = "\n".join(
             f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
@@ -199,6 +205,7 @@ async def generate_recommend_message(
     conversation_context = (
         f"Recent conversation summary: {chat_summary}\n\n" if chat_summary else ""
     )
+    revision_block = f"\n\n{revision_note}" if revision_note else ""
 
     try:
         response = await openai_client.chat.completions.create(
@@ -229,6 +236,7 @@ async def generate_recommend_message(
                         f"Recommended Cards (with their actual content):\n{card_block}\n\n"
                         "For each card, identify which of the user's interests or recent conversation topics it actually connects to, "
                         "then write ONE sentence that covers all cards honestly."
+                        f"{revision_block}"
                     ),
                 },
             ],
@@ -279,6 +287,65 @@ async def check_message_card_consistency(
     except Exception as exc:
         logger.warning("Consistency check failed (defaulting to OK): %s", exc)
         return True
+
+
+async def judge_source_relevance(
+    user_query: str,
+    doc_context: str,
+    web_results: List[Dict[str, str]],
+) -> str:
+    """Decide which of two concurrently-fetched sources actually addresses the query.
+
+    Replaces the old sequential "use docs if non-empty, else try DDG" gate, which
+    trusted any non-empty docs result regardless of relevance. Both sources are
+    now fetched concurrently by the caller; this is the judge step that picks
+    between them. Returns 'docs', 'web', or 'none'.
+    """
+    if not doc_context and not web_results:
+        return "none"
+    web_block = "\n\n".join(
+        f"- {r.get('title', '')}: {r.get('snippet', '')}" for r in (web_results or [])
+    ) or "(없음)"
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You judge which of two candidate information sources, if any, actually "
+                        "addresses a Korean user's question. Source A is from a curated internal "
+                        "policy document database; Source B is from a general web search. "
+                        "Reply with ONLY one word: 'A' if Source A is relevant and sufficient, "
+                        "'B' if Source A is not relevant or empty but Source B is, or 'NONE' if "
+                        "neither source actually addresses the question."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Question: {user_query}\n\n"
+                        f"Source A (internal docs):\n{doc_context or '(없음)'}\n\n"
+                        f"Source B (web search):\n{web_block}"
+                    ),
+                },
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        if verdict.startswith("A"):
+            return "docs"
+        if verdict.startswith("B"):
+            return "web"
+        return "none"
+    except Exception as exc:
+        logger.warning("Source relevance judge failed (defaulting by availability): %s", exc)
+        if doc_context:
+            return "docs"
+        if web_results:
+            return "web"
+        return "none"
 
 
 def _build_web_search_messages(
