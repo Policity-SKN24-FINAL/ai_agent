@@ -9,14 +9,14 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import models
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
 EMBED_MODEL      = os.getenv("EMBED_MODEL", "jhgan/ko-sroberta-multitask")
 RERANK_MODEL     = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
-SCORE_THRESHOLD  = float(os.getenv("SEARCH_SCORE_THRESHOLD", "0.7"))
+SCORE_THRESHOLD  = float(os.getenv("SEARCH_SCORE_THRESHOLD", "0.76"))
 TOP_K_RAG        = 5
 TOP_K_RECOMMEND  = 3
 
@@ -193,7 +193,80 @@ def new_chat_card_recommendations(
         ]
     }
 
+def chat_card_recommendations(
+    user_profile_text: str,
+    seen_card_ids: Optional[list[int]] = None,
+    qdrant_client: Optional[Any] = None,
+    top_k: int = 3,
+) -> Dict[str, Any]:
+    query_vector = embed(user_profile_text)
 
+    # Fetch extra candidates so reranker has room to work (#9)
+    candidates_k = top_k * 2
+
+    search_filter = (
+        Filter(
+            must_not=[
+                FieldCondition(key="card_id", match=MatchAny(any=seen_card_ids))
+            ]
+        )
+        if seen_card_ids
+        else None
+    )
+    hits = qdrant_client.search(
+        collection_name="policity_cards",
+        query_vector=query_vector,
+        query_filter=search_filter,
+        limit=candidates_k,
+        with_payload=True,
+    )
+
+    # Rerank candidates using cross-encoder (#9)
+    reranker = _get_reranker()
+    if reranker and hits:
+        pairs = [
+            (user_profile_text, hit.payload.get("content", hit.payload.get("title", "")))
+            for hit in hits
+        ]
+        scores = reranker.predict(pairs)
+        hits = [h for _, h in sorted(zip(scores, hits), key=lambda x: x[0], reverse=True)]
+
+    hits = hits[:top_k]
+
+    # Fallback: pad to top_k using best-scoring cards (seen cards included)
+    if len(hits) < top_k:
+        already_chosen_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
+        fallback_hits = qdrant_client.search(
+            collection_name="policity_cards",
+            query_vector=query_vector,
+            limit=max(top_k * 10, 50),
+            with_payload=True,
+        )
+        if reranker and fallback_hits:
+            pairs = [
+                (user_profile_text, h.payload.get("content", h.payload.get("title", "")))
+                for h in fallback_hits
+            ]
+            scores = reranker.predict(pairs)
+            fallback_hits = [h for _, h in sorted(zip(scores, fallback_hits), key=lambda x: x[0], reverse=True)]
+        for h in fallback_hits:
+            if len(hits) >= top_k:
+                break
+            if str(h.payload.get("card_id", h.id)) not in already_chosen_ids:
+                hits.append(h)
+                already_chosen_ids.add(str(h.payload.get("card_id", h.id)))
+
+    return {
+        "recommendations": [
+            {
+                "card_id":  str(h.payload.get("card_id", h.id)),
+                "title":    h.payload.get("title"),
+                "content":  (h.payload.get("content") or "")[:200],  # snippet for LLM (#7)
+                "score":    h.score,
+            }
+            for h in hits
+        ]
+    }
 # ── Policy doc search ─────────────────────────────────────────────────────────
 
 def _fetch_adjacent_chunks(

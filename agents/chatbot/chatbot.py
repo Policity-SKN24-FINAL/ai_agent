@@ -34,6 +34,7 @@ from .qdrant import (
     build_full_card_context,
     build_eligibility_card_context,
     build_recommend_reason_context,
+    chat_card_recommendations,
     fetch_card_by_id,
     new_chat_card_recommendations,
     # recommend_cards_tool,
@@ -340,7 +341,7 @@ async def _handle_recommend(
         log_tag = "recommend_profile"
 
     logger.info("[6/6][%s] Fetching recommendations | embed_text='%s'", log_tag, embed_text[:100])
-    rec_result = new_chat_card_recommendations(
+    rec_result = chat_card_recommendations(
         user_profile_text=embed_text,
         seen_card_ids=seen_card_ids or [],  # #4: exclude already-seen cards
         top_k=3,
