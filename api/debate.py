@@ -248,7 +248,8 @@ async def _cmd_question(session_id: int, req: DebateCommand):
 
     # ── 입력 검증 (사용자 질문에도 동일한 필터 적용) ─────────────────────────
     user_filter  = UserFilterTools(openai_client, qdrant_client)
-    policy_title = policy_card.get("title", "")
+    # 주제이탈 판정은 card 제목이 아니라 '토론 주제(debate_topic)' 전체 기준 (off_topic 오탐 방지)
+    policy_title = policy_card.get("debate_topic") or policy_card.get("title", "")
     filter_result = await asyncio.get_event_loop().run_in_executor(
         None, lambda: user_filter.check(req.user_input, policy_title)
     )
