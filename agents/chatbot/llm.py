@@ -185,8 +185,14 @@ async def generate_recommend_message(
     card_titles: str,
     card_summaries: Optional[List[Dict]] = None,
     chat_summary: Optional[str] = None,
+    revision_note: Optional[str] = None,
 ) -> str:
-    """Generate a short, friendly intro message for card recommendations."""
+    """Generate a short, friendly intro message for card recommendations.
+
+    revision_note: if provided (set when a prior attempt failed the consistency
+    critic), it's appended to the prompt so this call acts as the "revise" half
+    of a critique-and-revise pass rather than a blind retry.
+    """
     if card_summaries:
         card_block = "\n".join(
             f"- {s['title']}: {s['content'][:150]}" if s.get("content") else f"- {s['title']}"
@@ -199,6 +205,7 @@ async def generate_recommend_message(
     conversation_context = (
         f"Recent conversation summary: {chat_summary}\n\n" if chat_summary else ""
     )
+    revision_block = f"\n\n{revision_note}" if revision_note else ""
 
     try:
         response = await openai_client.chat.completions.create(
@@ -229,6 +236,7 @@ async def generate_recommend_message(
                         f"Recommended Cards (with their actual content):\n{card_block}\n\n"
                         "For each card, identify which of the user's interests or recent conversation topics it actually connects to, "
                         "then write ONE sentence that covers all cards honestly."
+                        f"{revision_block}"
                     ),
                 },
             ],
@@ -281,8 +289,171 @@ async def check_message_card_consistency(
         return True
 
 
-async def generate_clarifying_question(user_query: str, user_profile_text: str) -> str:
+async def judge_source_relevance(
+    user_query: str,
+    doc_context: str,
+    web_results: List[Dict[str, str]],
+) -> str:
+    """Decide which of two concurrently-fetched sources actually addresses the query.
+
+    Replaces the old sequential "use docs if non-empty, else try DDG" gate, which
+    trusted any non-empty docs result regardless of relevance. Both sources are
+    now fetched concurrently by the caller; this is the judge step that picks
+    between them. Returns 'docs', 'web', or 'none'.
+    """
+    if not doc_context and not web_results:
+        return "none"
+    web_block = "\n\n".join(
+        f"- {r.get('title', '')}: {r.get('snippet', '')}" for r in (web_results or [])
+    ) or "(없음)"
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You judge which of two candidate information sources, if any, actually "
+                        "addresses a Korean user's question. Source A is from a curated internal "
+                        "policy document database; Source B is from a general web search. "
+                        "Reply with ONLY one word: 'A' if Source A is relevant and sufficient, "
+                        "'B' if Source A is not relevant or empty but Source B is, or 'NONE' if "
+                        "neither source actually addresses the question."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Question: {user_query}\n\n"
+                        f"Source A (internal docs):\n{doc_context or '(없음)'}\n\n"
+                        f"Source B (web search):\n{web_block}"
+                    ),
+                },
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        if verdict.startswith("A"):
+            return "docs"
+        if verdict.startswith("B"):
+            return "web"
+        return "none"
+    except Exception as exc:
+        logger.warning("Source relevance judge failed (defaulting by availability): %s", exc)
+        if doc_context:
+            return "docs"
+        if web_results:
+            return "web"
+        return "none"
+
+
+def _build_web_search_messages(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> List[Dict]:
+    sources_block = "\n\n".join(
+        f"[{i+1}] {r['title']}\n{r['snippet']}\n(source: {r['url']})"
+        for i, r in enumerate(search_results)
+    ) or "(없음)"
+
+    transcript = "\n".join(
+        f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+        for m in (chat_history or [])
+        if isinstance(m, dict)
+    ) or "(없음)"
+
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a Korean political information assistant. "
+                "The user's question could not be answered from internal policy data, "
+                "so you are given web search results instead. "
+                "Answer ONLY using the facts in the search results below — do NOT add "
+                "general knowledge or speculation beyond what they state. "
+                "Be factual, balanced, and concise (under 800 characters). Respond in Korean. "
+                "Do NOT repeat the source URLs in your answer text — they are shown separately."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Conversation history:\n{transcript}\n\n"
+                f"User interests: {user_profile_text or '(없음)'}\n\n"
+                f"User query: {user_query}\n\n"
+                f"Search results:\n{sources_block}"
+            ),
+        },
+    ]
+
+
+async def generate_web_search_answer(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+) -> Dict:
+    """Non-streaming variant of generate_web_search_answer_stream — used so the
+    candidate answer can be run through check_ai_bias before anything is sent
+    to the user (DuckDuckGo content is uncurated, unlike policity_docs/cards,
+    so this is the one generation path in the file that needs that gate)."""
+    messages = _build_web_search_messages(
+        user_query, search_results, user_profile_text, chat_history,
+    )
+    response = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=500,
+    )
+    return {
+        "answer":        response.choices[0].message.content.strip(),
+        "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
+    }
+
+
+async def generate_web_search_answer_stream(
+    user_query: str,
+    search_results: List[Dict[str, str]],
+    user_profile_text: Optional[str] = None,
+    chat_history: Optional[List[Dict]] = None,
+):
+    """Async generator yielding text chunks for a card-less query answered from
+    DuckDuckGo results (used only when policity_docs had nothing relevant).
+    Grounds the answer strictly in the provided snippets — this is uncurated
+    web content, not vetted policity_docs, so it must not blend in general
+    model knowledge the way the card/doc-based answer prompt does.
+    """
+    messages = _build_web_search_messages(
+        user_query, search_results, user_profile_text, chat_history,
+    )
+    stream = await openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        temperature=0.3,
+        max_tokens=500,
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta.content if chunk.choices else None
+        if delta:
+            yield delta
+
+
+async def generate_clarifying_question(
+    user_query: str,
+    user_profile_text: str,
+    chat_history: Optional[List[Dict]] = None,
+) -> str:
     """Generate a friendly clarifying question when no card context is available."""
+    transcript = "\n".join(
+        f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+        for m in (chat_history or [])
+        if isinstance(m, dict)
+    ) or "(없음)"
     try:
         response = await openai_client.chat.completions.create(
             model=OPENAI_MODEL,
@@ -293,14 +464,17 @@ async def generate_clarifying_question(user_query: str, user_profile_text: str) 
                         "You are a friendly Korean political information assistant. "
                         "The user asked a question but hasn't selected a specific policy card. "
                         "Write ONE short, warm clarifying question in Korean to help narrow down what policy they're asking about. "
-                        "Use the user's profile interests and their query as context to make the question feel personal and relevant. "
+                        "Use the user's profile interests, conversation history, and their query as context to make the question feel personal and relevant. "
                         "Do NOT answer the question. Do NOT suggest specific card titles. "
                         "Reply with ONLY the question, no quotes, no extra text."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"User query: {user_query}\nUser interests: {user_profile_text}",
+                    "content": (
+                        f"Conversation history:\n{transcript}\n\n"
+                        f"User query: {user_query}\nUser interests: {user_profile_text}"
+                    ),
                 },
             ],
             temperature=0.7,
@@ -502,6 +676,44 @@ async def generate_recommend_reason(user_profile_text: str, card_context: str) -
         return {"answer": "회원님의 관심사와 잘 맞는 카드라서 추천드렸어요!", "prompt_tokens": 0}
 
 
+_RECOMMEND_GATE_SYSTEM = (
+    "You decide whether a single Korean chat message is asking to be RECOMMENDED or SHOWN "
+    "something (a policy, benefit, or card) — e.g. asking what's good/useful/relevant for them, "
+    "asking for suggestions, or expressing a policy-relevant need/complaint (e.g. cost of living, "
+    "rent, jobs, welfare) that a recommended policy could address.\n\n"
+    "Answer YES if the message itself is asking for a recommendation/suggestion/listing of "
+    "options, OR is a policy-adjacent statement that a recommended policy/benefit could help with "
+    "(e.g. complaints about 월세/전세, 취업, 생활비, 금리, 세금, 복지, 의료, 교육, or other economic/social "
+    "hardship topics). Answer NO for: pure small talk with no policy relevance, a specific factual "
+    "question about a policy/card already being discussed (eligibility, deadlines, amounts, "
+    "application process for a NAMED topic), or a question naming a specific known topic rather "
+    "than asking what's out there.\n\n"
+    "Reply with ONLY YES or NO."
+)
+
+
+async def llm_signals_recommendation(user_query: str) -> bool:
+    """Semantic replacement for the old keyword-substring gate — decides whether the
+    current message should be allowed to be classified as a recommend intent at all.
+    Catches paraphrases and policy-adjacent statements (e.g. "월세가 너무 비싸") that the
+    keyword list missed because they don't contain explicit words like "추천"/"알려줘"."""
+    try:
+        response = await openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": _RECOMMEND_GATE_SYSTEM},
+                {"role": "user", "content": user_query},
+            ],
+            temperature=0,
+            max_tokens=5,
+        )
+        verdict = response.choices[0].message.content.strip().upper()
+        return verdict.startswith("YES")
+    except Exception as exc:
+        logger.warning("Recommend gate check failed (defaulting to False): %s", exc)
+        return False
+
+
 async def classify_user_intent(
     user_query: str,
     card_context: str,
@@ -523,40 +735,47 @@ async def classify_user_intent(
     last_2_user_msgs = [m for m in valid_recent_turns if m.get("role") == "user"][-2:]
     if allow_recommend:
         paths_ab = """
-    ### MANDATORY FIRST CHECK — Count casual messages
-    Before anything else, evaluate each of the 3 user messages (Last 2 + Current) independently:
-
-    A message is "casual" if it is purely personal small-talk with no policy relevance — e.g. food preferences, hobbies, personal feelings, greetings, or entertainment.
-
-    A message is "policy-adjacent" (NOT casual) if it touches any of the following, even as a complaint or passing remark:
+    ### Path B — "Interest Extraction"
+    Trigger: The Current message is "policy-adjacent" — i.e. it touches any of the following,
+    even as a complaint, passing remark, or a general request to be shown options:
     - Korean politics, legislation, bills, elections, political parties, or politicians
     - Economic hardship topics: 물가 (prices/inflation), 월세/전세/부동산 (rent/housing), 취업/실업 (employment), 금리 (interest rates), 세금 (taxes), 생활비 (cost of living)
     - Social issues: 교육 (education policy), 복지 (welfare), 의료 (healthcare), 환경 (environment), 청년 문제 (youth issues)
     - News events or any topic that a government policy card could address
+    - A general "what's out there for me / what's good for me to know" request with no specific
+      named topic — e.g. "나한테 맞는 정책 뭐 있을까?", "내가 알면 좋은 정책 뭐야?", "필요한 정책 좀 찾아줘",
+      "어떤 지원이 있을까?" — as opposed to a specific factual question about a named,
+      already-identified topic (e.g. "전세자금대출 조건이 뭐야?", "이거 신청 기간 언제까지야?", which are
+      Path C/card_inquiry instead, even with no Card Context present — see the note in Path C).
 
-    Count how many of the 3 messages are casual (not policy-adjacent).
+    This trigger does NOT depend on prior turns or how many previous messages were casual — judge
+    the Current message on its own. Small talk in earlier turns is irrelevant here.
 
-    - If ALL 3 are casual → **Path A** (do not read further, output Path A immediately).
-    - If the Last 2 are casual BUT the Current message is policy-adjacent → **Path B**.
-    - Otherwise → continue to Path C or Path D below.
+    Action: Check whether a SPECIFIC, searchable topic/keyword can be extracted from the current
+    message — e.g. "월세", "전세자금대출", "청년 일자리", "출산 지원금". A topic counts as specific
+    enough only if it names an actual subject area you could search policy documents for.
 
-    ---
+    - If a specific topic CAN be extracted (e.g. "월세가 너무 비싸" → "월세/주거비"):
+      - intent: "recommend_based_on_user_query"
+      - reply: "현재 관심: {extracted keywords}"
+      - reason: one sentence explaining what policy-adjacent topic was extracted.
 
-    ### Path A — "Profile Recommendation"
-    Trigger: ALL 3 messages (Last 2 + Current) are casual. This check is absolute — if all 3 are casual, always choose Path A regardless of Card Context.
+    - If the message is a maximally generic "what's good for me / what should I know" request
+      with NO specific topic at all — e.g. "내가 알면 좋은 정책 뭐야?", "나한테 맞는 정책 뭐 있을까?",
+      "정책 추천해줘", "필요한 정책 좀 찾아줘" — there is nothing to search for, so use the user's
+      profile instead:
+      - intent: "recommend_based_on_user_profile"
+      - reply: ""
+      - reason: one sentence confirming the request was too generic to extract a specific topic,
+        so the user's profile will be used instead.
 
-    - intent: "recommend_based_on_user_profile"
-    - reply: ""
-    - reason: one sentence confirming all 3 messages were casual small-talk with no policy relevance.
-
-    ### Path B — "Interest Extraction"
-    Trigger: Last 2 messages are casual, AND the Current message is policy-adjacent.
-
-    Action: Extract the key topic(s) from the current message as concise Korean keywords.
-
-    - intent: "recommend_based_on_user_query"
-    - reply: "현재 관심: {extracted keywords}"
-    - reason: one sentence explaining what policy-adjacent topic was extracted.
+    If the Current message is pure small talk (food, hobbies, feelings, greetings, entertainment,
+    with no policy relevance and no general "what's good for me" framing), do NOT use Path B —
+    continue to Path C and classify it as daily_life there, same as if recommendation intents were
+    unavailable. Do not try to count how many prior turns were also small talk and do not produce
+    "recommend_based_on_user_profile" yourself — a separate system outside this prompt already
+    tracks consecutive small-talk turns and will switch to a recommendation after enough of them
+    accumulate. Your job here is only to classify the Current message correctly, turn by turn.
 """
     else:
         paths_ab = """
@@ -580,15 +799,18 @@ async def classify_user_intent(
     ### INPUTS PROVIDED
     1. Card Context: Background information on the current topic the user is viewing.
     2. Recent Conversation: The last few turns of the chat (both USER and ASSISTANT messages, chronological), provided for context.
-    3. Last 2 User Messages: The user's previous two chat inputs specifically, extracted from Recent Conversation (used for the casual-message count below).
+    3. Last 2 User Messages: The user's previous two chat inputs specifically, extracted from Recent Conversation, provided as extra context only.
     4. Current User Message (user_query): The immediate message you must evaluate and possibly respond to.
 
     ### CONTEXT CONTINUITY RULE (apply before everything else)
     Before classifying the Current User Message on its own, check whether it is a short, context-dependent follow-up to the immediately preceding ASSISTANT message in Recent Conversation — e.g. it uses pronouns or bare references ("그거", "거기", "그럼 나는?", "거기 어디서 해?", "언제까지야?") and has no policy/topic keywords of its own. If so, DO NOT judge it in isolation: inherit the topic of that prior exchange. A short follow-up to a policy-adjacent exchange is itself policy-adjacent, even if it contains no policy keywords by itself.
+
+    ### ELIGIBILITY FOLLOW-UP RULE (apply before Path B/C)
+    If the immediately preceding ASSISTANT message asked the user to confirm or provide a personal fact needed to judge eligibility for the Card Context (e.g. it asked about income/저소득층 여부, 거주 지역, 나이, 재학 여부, household type, etc.), and the Current User Message answers or states that fact — even as a plain statement with no question mark, e.g. "나 저소득층인데", "부산 살아요", "23살이에요" — this is NEVER "daily_life". It must be classified as "card_inquiry" with reply: "" so the eligibility-checking pipeline (which actually verifies the stated fact against the card's criteria) handles it, instead of being answered here as free conversation.
 {paths_ab}
 
     ### Path C — "Conversational Reply"
-    Conditions: Fewer than 3 of the 3 messages are casual — i.e. the current message OR at least one of the Last 2 messages is policy-adjacent. Only reach this path if Path A and Path B do not apply.
+    Conditions: Path B does not apply to the Current message — i.e. it's pure small talk with no policy relevance and no general "what's good for me" framing, OR it's a direct question about the Card Context or a specific named topic.
 
     Action: Reply naturally to the Current User Message.
 
@@ -624,7 +846,8 @@ async def classify_user_intent(
         f"{m['role'].upper()}: {m['content']}" for m in valid_recent_turns
     ) or "No previous messages."
 
-    # Last 2 user messages specifically — used for the mandatory casual-message count.
+    # Last 2 user messages specifically — extra context for the model, no longer load-bearing
+    # for any path-selection logic (Path A's casual-message count was removed).
     formatted_last_2 = "\n".join(f"- {m['content']}" for m in last_2_user_msgs) or "No previous messages."
 
     # Construct the user message payload

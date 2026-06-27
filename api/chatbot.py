@@ -44,6 +44,13 @@ class ChatRequest(BaseModel):
     user_query: Optional[str] = None
 
     card_id:         Optional[Union[str, int]] = None
+    card_data: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Full InfoCard row from MySQL (Django), nested/deserialized — "
+                     "card_id, type, title, intro, summary{}, core_content, perspectives[], "
+                     "debate_topic, source_urls[]. Qdrant only embeds intro, so this is the "
+                     "source of full content when card_id is set.",
+    )
     chat_session_id: Optional[str] = None
 
     chat_history: Optional[List[Dict[str, Any]]] = Field(
@@ -61,6 +68,10 @@ class ChatRequest(BaseModel):
     daily_life_count: int = Field(
         default=0,
         description="Consecutive daily-life turn counter for this session; persisted by Django.",
+    )
+    clarifying_question_count: int = Field(
+        default=0,
+        description="Consecutive unresolved card_inquiry clarifying-question counter; persisted by Django.",
     )
     request_summary: bool
     recent_msg_ids:    Optional[List[int]] = Field(default=None, description="IDs of recent messages in the session.")

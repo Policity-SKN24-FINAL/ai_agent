@@ -9,14 +9,14 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from qdrant_client import models
-from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue, MatchAny
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
 EMBED_MODEL      = os.getenv("EMBED_MODEL", "jhgan/ko-sroberta-multitask")
 RERANK_MODEL     = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
-SCORE_THRESHOLD  = float(os.getenv("SEARCH_SCORE_THRESHOLD", "0.6"))
+SCORE_THRESHOLD  = float(os.getenv("SEARCH_SCORE_THRESHOLD", "0.76"))
 TOP_K_RAG        = 5
 TOP_K_RECOMMEND  = 3
 
@@ -57,6 +57,78 @@ def _build_card_context(payload: Dict) -> str:
         for k, v in payload.items()
         if k in _CARD_CONTEXT_FIELDS and isinstance(v, str) and v.strip()
     )
+
+
+# ── Structured card_data projectors (full MySQL row, not the thin Qdrant payload) ──
+# Each call site gets only the slice of card content it needs, instead of one
+# flat blob — cheap calls (clarifying/eligibility questions) stay cheap, and
+# only the main answer-generation call pays for the full core_content/perspectives.
+
+def build_eligibility_card_context(card_data: Dict) -> str:
+    """Title + summary highlights — for clarifying questions, eligibility checks,
+    missing-info questions. Cheap: skips core_content and perspectives."""
+    summary = card_data.get("summary") or {}
+    lines = [f"title: {card_data.get('title', '')}"]
+
+    if card_data.get("intro"):
+        lines.append(f"intro: {card_data['intro']}")
+
+    if summary.get("category"):
+        lines.append(f"category: {summary['category']}")
+
+    points = summary.get("summary_points") or []
+    if points:
+        lines.append("summary_points: " + " / ".join(points))
+
+    if summary.get("youth_connection"):
+        lines.append(f"youth_connection: {summary['youth_connection']}")
+
+    policy_details = summary.get("policy_details") or {}
+    if policy_details:
+        detail_lines = []
+        if policy_details.get("target"):
+            detail_lines.append(f"target: {policy_details['target']}")
+        if policy_details.get("content"):
+            detail_lines.append(f"content: {policy_details['content']}")
+        if policy_details.get("period"):
+            detail_lines.append(f"period: {policy_details['period']}")
+        if policy_details.get("method"):
+            detail_lines.append(f"method: {policy_details['method']}")
+        if policy_details.get("contact"):
+            detail_lines.append(f"contact: {policy_details['contact']}")
+        if detail_lines:
+            lines.append("policy_details: " + " / ".join(detail_lines))
+
+    return "\n".join(line for line in lines if line.strip())
+
+
+
+def build_full_card_context(card_data: Dict) -> str:
+    """Title + core_content + perspectives + debate_topic — for the main
+    answer-generation call, where depth actually matters to the user."""
+    lines = [f"title: {card_data.get('title', '')}"]
+    if card_data.get("core_content"):
+        lines.append(f"core_content: {card_data['core_content']}")
+    perspectives = card_data.get("perspectives") or []
+    if perspectives:
+        persp_lines = "\n".join(
+            f"- [{p.get('media', '')}] {p.get('stance', '')}" for p in perspectives
+        )
+        lines.append(f"perspectives:\n{persp_lines}")
+    return "\n".join(line for line in lines if line.strip())
+
+
+def build_recommend_reason_context(card_data: Dict) -> str:
+    """Summary + debate_topic — mid slice for recommend-reason rationale,
+    no need for the full core_content."""
+    summary = card_data.get("summary") or {}
+    lines = [f"title: {card_data.get('title', '')}"]
+    points = summary.get("summary_points") or []
+    if points:
+        lines.append("summary_points: " + " / ".join(points))
+    if card_data.get("debate_topic"):
+        lines.append(f"debate_topic: {card_data['debate_topic']}")
+    return "\n".join(line for line in lines if line.strip())
 
 
 # ── Card fetch ────────────────────────────────────────────────────────────────
@@ -121,7 +193,80 @@ def new_chat_card_recommendations(
         ]
     }
 
+def chat_card_recommendations(
+    user_profile_text: str,
+    seen_card_ids: Optional[list[int]] = None,
+    qdrant_client: Optional[Any] = None,
+    top_k: int = 3,
+) -> Dict[str, Any]:
+    query_vector = embed(user_profile_text)
 
+    # Fetch extra candidates so reranker has room to work (#9)
+    candidates_k = top_k * 2
+
+    search_filter = (
+        Filter(
+            must_not=[
+                FieldCondition(key="card_id", match=MatchAny(any=seen_card_ids))
+            ]
+        )
+        if seen_card_ids
+        else None
+    )
+    hits = qdrant_client.search(
+        collection_name="policity_cards",
+        query_vector=query_vector,
+        query_filter=search_filter,
+        limit=candidates_k,
+        with_payload=True,
+    )
+
+    # Rerank candidates using cross-encoder (#9)
+    reranker = _get_reranker()
+    if reranker and hits:
+        pairs = [
+            (user_profile_text, hit.payload.get("content", hit.payload.get("title", "")))
+            for hit in hits
+        ]
+        scores = reranker.predict(pairs)
+        hits = [h for _, h in sorted(zip(scores, hits), key=lambda x: x[0], reverse=True)]
+
+    hits = hits[:top_k]
+
+    # Fallback: pad to top_k using best-scoring cards (seen cards included)
+    if len(hits) < top_k:
+        already_chosen_ids = {str(h.payload.get("card_id", h.id)) for h in hits}
+        fallback_hits = qdrant_client.search(
+            collection_name="policity_cards",
+            query_vector=query_vector,
+            limit=max(top_k * 10, 50),
+            with_payload=True,
+        )
+        if reranker and fallback_hits:
+            pairs = [
+                (user_profile_text, h.payload.get("content", h.payload.get("title", "")))
+                for h in fallback_hits
+            ]
+            scores = reranker.predict(pairs)
+            fallback_hits = [h for _, h in sorted(zip(scores, fallback_hits), key=lambda x: x[0], reverse=True)]
+        for h in fallback_hits:
+            if len(hits) >= top_k:
+                break
+            if str(h.payload.get("card_id", h.id)) not in already_chosen_ids:
+                hits.append(h)
+                already_chosen_ids.add(str(h.payload.get("card_id", h.id)))
+
+    return {
+        "recommendations": [
+            {
+                "card_id":  str(h.payload.get("card_id", h.id)),
+                "title":    h.payload.get("title"),
+                "content":  (h.payload.get("content") or "")[:200],  # snippet for LLM (#7)
+                "score":    h.score,
+            }
+            for h in hits
+        ]
+    }
 # ── Policy doc search ─────────────────────────────────────────────────────────
 
 def _fetch_adjacent_chunks(
