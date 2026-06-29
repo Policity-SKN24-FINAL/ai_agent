@@ -76,7 +76,7 @@ def run_hate_detection(
     text: str,
     qdrant_client,
     openai_client=None,  # 하위 호환용 (미사용)
-    vector_threshold: float = 0.82,
+    vector_threshold: float = 0.70,
 ) -> Dict:
     """
     혐오표현 탐지 통합 실행.
@@ -90,7 +90,7 @@ def run_hate_detection(
     ----------
     text              : 검사할 텍스트
     qdrant_client     : QdrantClient
-    vector_threshold  : 벡터 유사도 차단 임계값 (기본 0.82)
+    vector_threshold  : 벡터 유사도 차단 임계값 (기본 0.70)
 
     Returns
     -------
