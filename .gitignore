@@ -67,6 +67,7 @@ upload_hate_collection.py
 # ── AWS  ──────────────────────────────────────────────────
 policity-aiagent.pem
 
+/docs
 
 # md 파일들
 RAG_RELEVANCE_FIX_GUIDE.md
