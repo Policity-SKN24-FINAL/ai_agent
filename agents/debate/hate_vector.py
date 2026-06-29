@@ -7,7 +7,7 @@ debate_agent/hate_vector.py
   vector_hate_filter()    → 입력 문장 임베딩 후 유사도 검색 → threshold 이상이면 차단
 
 임베딩: jhgan/ko-sroberta-multitask (768d)
-임계값: 기본 0.82 (조정 가능)
+임계값: 기본 0.70 (조정 가능)
 
 카테고리별 예시 문장:
   political_slur  : 정치인 멸칭·비하 발언
@@ -206,7 +206,7 @@ def vector_hate_filter(
     text: str,
     qdrant_client,
     openai_client=None,  # 하위 호환용 (미사용)
-    threshold: float = 0.82,
+    threshold: float = 0.70,
     top_k: int = 3,
 ) -> Dict:
     """
