@@ -35,6 +35,7 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+._*
 
 # ── Jupyter ──────────────────────────────────────
 .ipynb_checkpoints/
